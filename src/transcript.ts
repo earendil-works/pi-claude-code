@@ -204,8 +204,42 @@ function assistantContent(message: AssistantMessage): NativeContentBlock[] {
   return canonicalAssistantContent(message);
 }
 
-export function prepareFrames(messages: Message[]): NativeFrame[] {
+/**
+ * Drop errored/aborted assistant turns (they may carry tool calls that never
+ * ran) and any tool call left without a result, plus results left without a call.
+ * The API rejects unpaired tool_use / tool_result blocks.
+ */
+function dropUnpairedTools(messages: Message[]): Message[] {
+  const kept = messages.filter(
+    (m) => !(m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")),
+  );
+  const resultIds = new Set<string>();
+  for (const m of kept) if (m.role === "toolResult") resultIds.add(m.toolCallId);
+  const callIds = new Set<string>();
+  const out: Message[] = [];
+  for (const m of kept) {
+    if (m.role === "assistant") {
+      const content = m.content.filter((b) => b.type !== "toolCall" || resultIds.has(b.id));
+      if (content.length !== m.content.length) {
+        // Native replay carriers embed the original tool_use blocks; drop them.
+        out.push({
+          ...m,
+          content,
+          diagnostics: m.diagnostics?.filter((item) => item.type !== NATIVE_REPLAY_DIAGNOSTIC),
+        });
+        for (const b of content) if (b.type === "toolCall") callIds.add(b.id);
+        continue;
+      }
+      for (const b of m.content) if (b.type === "toolCall") callIds.add(b.id);
+    }
+    out.push(m);
+  }
+  return out.filter((m) => m.role !== "toolResult" || callIds.has(m.toolCallId));
+}
+
+export function prepareFrames(rawMessages: Message[]): NativeFrame[] {
   const frames: NativeFrame[] = [];
+  const messages = dropUnpairedTools(rawMessages);
 
   for (const message of messages) {
     if (message.role === "system") continue;

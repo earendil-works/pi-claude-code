@@ -304,3 +304,20 @@ test("normalizes foreign tool call ids and drops foreign reasoning before replay
   assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, toolUse[1]!.id);
   assert.deepEqual(messages, original);
 });
+
+test("drops errored turns and tool calls that never got a result", () => {
+  const call = (id: string) => ({ type: "toolCall" as const, id, name: "bash", arguments: {} });
+  const base = { api: "test", provider: "claude-code", model: "sonnet", usage, timestamp: 1 };
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    { role: "assistant", ...base, content: [call("a"), call("b")], stopReason: "error" } as AssistantMessage,
+    { role: "assistant", ...base, content: [call("c"), call("d")], stopReason: "toolUse" } as AssistantMessage,
+    { role: "toolResult", toolCallId: "c", toolName: "bash", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 2 },
+    { role: "toolResult", toolCallId: "zzz", toolName: "bash", content: [{ type: "text", text: "stray" }], isError: false, timestamp: 3 },
+    { role: "user", content: "again", timestamp: 4 },
+  ];
+  const frames = prepareFrames(messages);
+  const json = JSON.stringify(frames);
+  for (const id of ["a", "b", "d", "zzz"]) assert.ok(!json.includes(`"${id}"`), id);
+  assert.ok(json.includes('"toolu_c"') || json.includes('"c"'));
+});
