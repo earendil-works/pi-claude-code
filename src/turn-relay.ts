@@ -111,6 +111,22 @@ const STRIPPED_REQUEST_HEADERS = new Set([
 
 const STRIPPED_RESPONSE_HEADERS = new Set(["connection", "transfer-encoding", "server", "date"]);
 
+// Reuse upstream TCP/TLS connections across turns and across freshly spawned
+// Claude Code workers (e.g. after tool-use boundaries). Node unrefs idle
+// keep-alive sockets automatically so the pool never keeps the process alive.
+const UPSTREAM_HTTPS_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 16,
+  maxFreeSockets: 4,
+});
+const UPSTREAM_HTTP_AGENT = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 16,
+  maxFreeSockets: 4,
+});
+
 /**
  * Describe a relay failure without losing what Node puts outside `message`:
  * connection errors carry their reason in `code`, and a connection attempt to
@@ -276,6 +292,8 @@ export class TurnRelay {
     this.sockets.add(response);
 
     let upstreamRequest: http.ClientRequest | undefined;
+    let upstreamResponse: http.IncomingMessage | undefined;
+    let upstreamEnded = false;
     try {
       let body = await this.readBody(request);
       this.originalRequestBody = Buffer.from(body);
@@ -303,6 +321,7 @@ export class TurnRelay {
 
       const pathPrefix = this.upstream.pathname.replace(/\/$/u, "");
       const transport = this.upstream.protocol === "https:" ? https : http;
+      const agent = this.upstream.protocol === "https:" ? UPSTREAM_HTTPS_AGENT : UPSTREAM_HTTP_AGENT;
       upstreamRequest = transport.request({
         protocol: this.upstream.protocol,
         hostname: this.upstream.hostname,
@@ -310,11 +329,12 @@ export class TurnRelay {
         method: "POST",
         path: `${pathPrefix}/v1/messages${requestUrl.search}`,
         headers,
+        agent,
         timeout: this.timeoutMs,
       });
       this.sockets.add(upstreamRequest);
 
-      const upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      upstreamResponse = await new Promise<http.IncomingMessage>((resolve, reject) => {
         upstreamRequest!.once("response", resolve);
         upstreamRequest!.once("error", reject);
         upstreamRequest!.end(body);
@@ -339,6 +359,7 @@ export class TurnRelay {
         }
         if (!response.write(chunk)) await this.waitForDrain(response);
       }
+      upstreamEnded = true;
       if (this.status === 200) this.capture.finish();
       response.end();
     } catch (error) {
@@ -348,9 +369,12 @@ export class TurnRelay {
       else response.destroy();
     } finally {
       if (upstreamRequest) this.sockets.delete(upstreamRequest);
+      if (upstreamResponse) this.sockets.delete(upstreamResponse);
       this.sockets.delete(request);
       this.sockets.delete(response);
-      upstreamRequest?.destroy();
+      // Only destroy the upstream request when the response did not finish cleanly;
+      // destroying a completed request would tear down the pooled keep-alive socket.
+      if (!upstreamEnded) upstreamRequest?.destroy();
     }
   }
 

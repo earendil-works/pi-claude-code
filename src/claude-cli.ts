@@ -1113,6 +1113,42 @@ class ClaudeProcess {
     return this.delivered || this.relay.used;
   }
 
+  /** Replay historical frames (with no final query) so a freshly spawned worker is ready for the next turn. */
+  async replayPrefix(frames: NativeFrame[], signal?: AbortSignal): Promise<void> {
+    if (!this.isAlive()) throw new Error("Claude Code process is no longer available");
+    signal?.throwIfAborted();
+    const abort = () => this.closeNow();
+    signal?.addEventListener("abort", abort, { once: true });
+    try {
+      await this.writeFrames(frames, signal);
+      this.tipHash = frameHistoryHash(frames);
+    } finally {
+      signal?.removeEventListener("abort", abort);
+    }
+  }
+
+  private async writeFrames(frames: NativeFrame[], signal?: AbortSignal): Promise<string | undefined> {
+    let turnUuid: string | undefined;
+    for (const frame of frames) {
+      const uuid = await writeFrame(this.child, frame);
+      if (frame.shouldQuery === false) {
+        for (;;) {
+          const event = await this.queue.next(signal, this.timeoutMs);
+          if (!event) throw await this.exitError("Claude Code exited before acknowledging history replay");
+          if (event.type === "result") {
+            if (event.num_turns !== 0 || event.is_error) {
+              throw new Error("Claude Code rejected zero-turn history replay");
+            }
+            break;
+          }
+        }
+      } else {
+        turnUuid = uuid;
+      }
+    }
+    return turnUuid;
+  }
+
   async run(input: RunClaudeInput, continuation: boolean): Promise<RunClaudeOutput> {
     if (!this.isAlive()) throw new Error("Claude Code process is no longer available");
     input.signal?.throwIfAborted();
@@ -1143,23 +1179,7 @@ class ClaudeProcess {
 
     try {
       const frames = continuation ? input.frames.slice(-1) : input.frames;
-      for (const frame of frames) {
-        const uuid = await writeFrame(this.child, frame);
-        if (frame.shouldQuery === false) {
-          for (;;) {
-            const event = await this.queue.next(input.signal, this.timeoutMs);
-            if (!event) throw await this.exitError("Claude Code exited before acknowledging history replay");
-            if (event.type === "result") {
-              if (event.num_turns !== 0 || event.is_error) {
-                throw new Error("Claude Code rejected zero-turn history replay");
-              }
-              break;
-            }
-          }
-        } else {
-          turnUuid = uuid;
-        }
-      }
+      turnUuid = await this.writeFrames(frames, input.signal);
 
       for (;;) {
         const event = await this.queue.next(input.signal, this.timeoutMs);
@@ -1288,7 +1308,17 @@ interface AcquiredProcess {
   sessionId?: string;
 }
 
+interface PendingPrewarm {
+  fingerprint: string;
+  tipHash: string;
+  createdAt: number;
+  claimed: boolean;
+  controller: AbortController;
+  promise: Promise<ClaudeProcess | undefined>;
+}
+
 const processCache = new Map<string, ClaudeProcess>();
+const prewarming = new Map<string, PendingPrewarm>();
 let managerTail: Promise<void> = Promise.resolve();
 
 async function withManagerLock<T>(operation: () => Promise<T> | T): Promise<T> {
@@ -1323,9 +1353,170 @@ async function discardProcess(acquired: AcquiredProcess): Promise<void> {
   await worker.close();
 }
 
+function abortPrewarm(pending: PendingPrewarm): void {
+  pending.controller.abort();
+  void pending.promise.then((worker) => worker?.close());
+}
+
+/** Evict idle cached or prewarming workers until total retained slots fit below the cap. */
+async function makeRoomForWorker(): Promise<void> {
+  while (processCache.size + prewarming.size >= MAX_CACHED_CLAUDE_PROCESSES) {
+    const oldestPrewarm = [...prewarming.entries()].sort((left, right) => left[1].createdAt - right[1].createdAt)[0];
+    const oldestIdle = [...processCache.entries()]
+      .filter(([, worker]) => !worker.busy)
+      .sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0];
+    if (!oldestPrewarm && !oldestIdle) break;
+    if (oldestPrewarm && (!oldestIdle || oldestPrewarm[1].createdAt <= oldestIdle[1].lastUsed)) {
+      prewarming.delete(oldestPrewarm[0]);
+      abortPrewarm(oldestPrewarm[1]);
+    } else if (oldestIdle) {
+      processCache.delete(oldestIdle[0]);
+      await oldestIdle[1].close();
+    }
+  }
+}
+
+function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("Claude Code request aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error("Claude Code request aborted"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+/**
+ * After a tool_use turn discards its tainted worker, start booting and
+ * pre-replaying a clean replacement while Pi executes the requested tool(s).
+ */
+async function startPrewarm(
+  sessionId: string,
+  input: RunClaudeInput,
+  plan: ClaudeLaunchPlan,
+  message: NativeMessage,
+): Promise<void> {
+  const prefixFrames: NativeFrame[] = [
+    ...input.frames.map((frame): NativeFrame => (frame.type === "user" ? { ...frame, shouldQuery: false as const } : frame)),
+    { type: "assistant", message: { role: "assistant", content: message.content } },
+  ];
+  const tipHash = frameHistoryHash(prefixFrames);
+
+  await withManagerLock(async () => {
+    if (processCache.has(sessionId)) return;
+    const previous = prewarming.get(sessionId);
+    if (previous) {
+      prewarming.delete(sessionId);
+      abortPrewarm(previous);
+    }
+    await makeRoomForWorker();
+    if (processCache.size + prewarming.size >= MAX_CACHED_CLAUDE_PROCESSES) return;
+
+    const controller = new AbortController();
+    const prewarmInput: RunClaudeInput = { ...input, signal: controller.signal, onEvent: undefined };
+    const promise = (async (): Promise<ClaudeProcess | undefined> => {
+      let worker: ClaudeProcess | undefined;
+      try {
+        worker = await ClaudeProcess.create(prewarmInput, plan);
+        await worker.replayPrefix(prefixFrames, controller.signal);
+        if (controller.signal.aborted || !worker.isAlive() || worker.isExpired()) {
+          await worker.close();
+          return undefined;
+        }
+        return worker;
+      } catch {
+        await worker?.close();
+        return undefined;
+      }
+    })();
+
+    const pending: PendingPrewarm = {
+      fingerprint: plan.fingerprint,
+      tipHash,
+      createdAt: Date.now(),
+      claimed: false,
+      controller,
+      promise,
+    };
+    prewarming.set(sessionId, pending);
+
+    void promise.then(async (worker) => {
+      const store = await withManagerLock(async () => {
+        if (pending.claimed) return true;
+        if (prewarming.get(sessionId) !== pending) return false;
+        prewarming.delete(sessionId);
+        if (!worker || !worker.isAlive() || worker.isExpired() || processCache.has(sessionId)) return false;
+        await makeRoomForWorker();
+        if (processCache.size + prewarming.size >= MAX_CACHED_CLAUDE_PROCESSES) return false;
+        processCache.set(sessionId, worker);
+        worker.armExpiryTimer(() => {
+          void expireProcess(sessionId, worker);
+        });
+        return true;
+      });
+      if (!store) await worker?.close();
+    });
+  });
+}
+
 async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Promise<AcquiredProcess> {
+  const sessionId = input.sessionId;
+  const expectedPrefix = sessionId && input.frames.length > 0 ? frameHistoryHash(input.frames.slice(0, -1)) : undefined;
+
+  // Claim a matching in-flight prewarm (or cancel a stale one) before waiting
+  // outside the manager lock so other sessions are never blocked.
+  const claimed = await withManagerLock(() => {
+    if (!sessionId) return undefined;
+    const pending = prewarming.get(sessionId);
+    if (!pending) return undefined;
+    const cached = processCache.get(sessionId);
+    if (cached?.busy) return undefined;
+    prewarming.delete(sessionId);
+    if (pending.fingerprint === plan.fingerprint && expectedPrefix === pending.tipHash) {
+      pending.claimed = true;
+      return pending;
+    }
+    abortPrewarm(pending);
+    return undefined;
+  });
+
+  if (claimed && sessionId) {
+    let prewarmed: ClaudeProcess | undefined;
+    try {
+      prewarmed = await awaitWithSignal(claimed.promise, input.signal);
+    } catch (error) {
+      abortPrewarm(claimed);
+      throw error;
+    }
+    if (prewarmed && prewarmed.isAlive() && !prewarmed.isExpired() && prewarmed.canContinue(input)) {
+      const adopted = await withManagerLock(async () => {
+        const cached = processCache.get(sessionId);
+        if (cached) {
+          if (cached.busy) return undefined;
+          processCache.delete(sessionId);
+          await cached.close();
+        }
+        await makeRoomForWorker();
+        prewarmed!.busy = true;
+        const retained = processCache.size + prewarming.size < MAX_CACHED_CLAUDE_PROCESSES;
+        if (retained) processCache.set(sessionId, prewarmed!);
+        return { worker: prewarmed!, retained, continuation: true, sessionId };
+      });
+      if (adopted) return adopted;
+    }
+    await prewarmed?.close();
+  }
+
   return withManagerLock(async () => {
-    const sessionId = input.sessionId;
     const cached = sessionId ? processCache.get(sessionId) : undefined;
     if (cached && !cached.busy) {
       cached.clearExpiryTimer();
@@ -1345,20 +1536,11 @@ async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Pr
     // A concurrent request must not mutate the cached conversation. It gets a
     // one-shot process, as does a request without Pi's stable session ID.
     const retain = !!sessionId && !cached?.busy;
-    if (retain) {
-      while (processCache.size >= MAX_CACHED_CLAUDE_PROCESSES) {
-        const victim = [...processCache.entries()]
-          .filter(([, worker]) => !worker.busy)
-          .sort((left, right) => left[1].lastUsed - right[1].lastUsed)[0];
-        if (!victim) break;
-        processCache.delete(victim[0]);
-        await victim[1].close();
-      }
-    }
+    if (retain) await makeRoomForWorker();
 
     const worker = await ClaudeProcess.create(input, plan);
     worker.busy = true;
-    const retained = retain && processCache.size < MAX_CACHED_CLAUDE_PROCESSES;
+    const retained = retain && processCache.size + prewarming.size < MAX_CACHED_CLAUDE_PROCESSES;
     if (retained) processCache.set(sessionId!, worker);
     return { worker, retained, continuation: false, sessionId };
   });
@@ -1366,22 +1548,29 @@ async function acquireProcess(input: RunClaudeInput, plan: ClaudeLaunchPlan): Pr
 
 /** Close warm Claude processes for one Pi session, or all sessions. */
 export async function closeClaudeProcesses(sessionId?: string): Promise<void> {
-  const workers = await withManagerLock(() => {
+  const { workers, pending } = await withManagerLock(() => {
     if (sessionId) {
       const worker = processCache.get(sessionId);
       processCache.delete(sessionId);
-      return worker ? [worker] : [];
+      const prewarm = prewarming.get(sessionId);
+      prewarming.delete(sessionId);
+      return { workers: worker ? [worker] : [], pending: prewarm ? [prewarm] : [] };
     }
-    const all = [...processCache.values()];
+    const allWorkers = [...processCache.values()];
     processCache.clear();
-    return all;
+    const allPending = [...prewarming.values()];
+    prewarming.clear();
+    return { workers: allWorkers, pending: allPending };
   });
-  await Promise.allSettled(workers.map((worker) => worker.close()));
+  for (const item of pending) item.controller.abort();
+  const prewarmed = await Promise.allSettled(pending.map((item) => item.promise));
+  const extra = prewarmed.flatMap((result) => (result.status === "fulfilled" && result.value ? [result.value] : []));
+  await Promise.allSettled([...workers, ...extra].map((worker) => worker.close()));
 }
 
 /** Test/debug visibility without exposing child processes themselves. */
 export function cachedClaudeProcessCount(): number {
-  return processCache.size;
+  return processCache.size + prewarming.size;
 }
 
 registerSessionResourceCleanup((sessionId) => {
@@ -1407,6 +1596,14 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
       });
     } else {
       await discardProcess(acquired);
+      if (
+        acquired.retained &&
+        acquired.sessionId &&
+        !input.signal?.aborted &&
+        output.message.content.some((block) => block.type === "tool_use")
+      ) {
+        await startPrewarm(acquired.sessionId, input, plan, output.message);
+      }
     }
     return output;
   } catch (error) {
