@@ -121,6 +121,48 @@ test("surfaces an error event from an otherwise successful SSE stream", async ()
   }
 });
 
+test("reuses pooled upstream keep-alive connections across relay instances", async () => {
+  let connections = 0;
+  const upstream = http.createServer(async (request, response) => {
+    for await (const _chunk of request);
+    response.writeHead(200, { "content-type": "text/event-stream" });
+    const usage = { input_tokens: 1, output_tokens: 1 };
+    const events = [
+      { type: "message_start", message: { id: "m1", role: "assistant", content: [], usage } },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+      { type: "message_stop" },
+    ];
+    response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  upstream.on("connection", () => {
+    connections += 1;
+  });
+  const upstreamPort = await listen(upstream);
+  const firstRelay = new TurnRelay(`http://127.0.0.1:${upstreamPort}`, 5_000);
+  const secondRelay = new TurnRelay(`http://127.0.0.1:${upstreamPort}`, 5_000);
+
+  try {
+    const firstUrl = await firstRelay.start();
+    const first = await fetch(`${firstUrl}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(first.status, 200);
+    await first.text();
+    await firstRelay.settled();
+    firstRelay.finishTurn();
+
+    const secondUrl = await secondRelay.start();
+    const second = await fetch(`${secondUrl}/v1/messages`, { method: "POST", body: "{}" });
+    assert.equal(second.status, 200);
+    await second.text();
+    await secondRelay.settled();
+
+    assert.equal(connections, 1);
+  } finally {
+    await firstRelay.close();
+    await secondRelay.close();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+  }
+});
+
 test("describes relay failures with their error code and nested errors", () => {
   const refused = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:1"), { code: "ECONNREFUSED" });
   assert.equal(describeFailure(refused), "Error: connect ECONNREFUSED 127.0.0.1:1");

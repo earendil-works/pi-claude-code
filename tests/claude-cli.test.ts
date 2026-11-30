@@ -583,8 +583,9 @@ for await (const line of input) {
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 4);
 
     // A tool call makes Claude's hidden history diverge because its inert MCP
-    // server has already returned a denial. Never retain that process; replay
-    // the real Pi tool result in a fresh process on the next request.
+    // server has already returned a denial. The tainted worker is discarded and
+    // a clean replacement is pre-warmed in the background while Pi runs the tool,
+    // so the follow-up tool_result turn reuses that fresh pre-replayed process.
     const toolCommon = {
       ...common,
       manifest: [
@@ -610,7 +611,8 @@ for await (const line of input) {
       frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "call-tool" }] } }],
     });
     assert.equal(toolCall.message.stop_reason, "tool_use");
-    assert.equal(cachedClaudeProcessCount(), 1);
+    // Tainted worker discarded; replacement pre-warmed within the two-worker cap.
+    assert.equal(cachedClaudeProcessCount(), 2);
     const afterTool = await runClaudeRequest({
       ...toolCommon,
       sessionId: "tool-session",
@@ -632,6 +634,56 @@ for await (const line of input) {
     });
     assert.equal(afterTool.message.id, "m_fake");
     assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 6);
+
+    // Also cover the case where pre-warming finishes before the tool returns.
+    const settledToolCall = await runClaudeRequest({
+      ...toolCommon,
+      sessionId: "tool-settled-session",
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "call-tool" }] } }],
+    });
+    assert.equal(settledToolCall.message.stop_reason, "tool_use");
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    const countBeforeSettledFollowup = (await readFile(processLog, "utf8")).trim().split("\n").length;
+    const afterSettledTool = await runClaudeRequest({
+      ...toolCommon,
+      sessionId: "tool-settled-session",
+      frames: [
+        {
+          type: "user",
+          message: { role: "user", content: [{ type: "text", text: "call-tool" }] },
+          shouldQuery: false,
+        },
+        { type: "assistant", message: { role: "assistant", content: settledToolCall.message.content } },
+        {
+          type: "user",
+          message: {
+            role: "user",
+            content: [{ type: "tool_result", tool_use_id: "tool_fake", content: "echoed" }],
+          },
+        },
+      ],
+    });
+    assert.equal(afterSettledTool.message.id, "m_fake");
+    // No extra spawn: the pre-warmed worker already moved into processCache and was reused.
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, countBeforeSettledFollowup);
+
+    // If the session branches instead of sending the expected tool result, the
+    // pre-warmed worker is discarded cleanly and replaced by a fresh process.
+    const secondToolCall = await runClaudeRequest({
+      ...toolCommon,
+      sessionId: "tool-branch-session",
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "call-tool" }] } }],
+    });
+    assert.equal(secondToolCall.message.stop_reason, "tool_use");
+    assert.equal(cachedClaudeProcessCount(), 2);
+    const branchedAfterTool = await runClaudeRequest({
+      ...toolCommon,
+      sessionId: "tool-branch-session",
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "different-branch" }] } }],
+    });
+    assert.equal(branchedAfterTool.message.id, "m_fake");
+    const countAfterToolBranch = (await readFile(processLog, "utf8")).trim().split("\n").length;
+    assert.ok(countAfterToolBranch >= countBeforeSettledFollowup + 2);
     assert.equal(explicitEnv.ANTHROPIC_API_KEY === "pi-test-explicit-dummy", true);
     assert.equal(common.env.ANTHROPIC_API_KEY === "pi-test-explicit-dummy", true);
     assert.equal(process.env.ANTHROPIC_API_KEY === "pi-test-dummy", true);
@@ -651,13 +703,13 @@ for await (const line of input) {
     };
     const foreign = await warmTurns("foreign-session", { STALE_RESULT: "foreign" });
     assert.equal(foreign.message.id, "m_fake_2");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 7);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, countAfterToolBranch + 1);
 
     // A stray result without a uuid fails the warm turn before any output, so
     // it is replayed once on a fresh process.
     const bare = await warmTurns("bare-session", { STALE_RESULT: "bare" });
     assert.equal(bare.message.id, "m_fake");
-    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, 9);
+    assert.equal((await readFile(processLog, "utf8")).trim().split("\n").length, countAfterToolBranch + 3);
 
     // A native error assistant reports its text, not an incomplete response.
     await assert.rejects(
