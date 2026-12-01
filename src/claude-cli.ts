@@ -1190,6 +1190,9 @@ class ClaudeProcess {
           if (this.relay.denied) detail += `, native retries denied ${this.relay.denied}`;
           const upstreamError = this.relay.errorText();
           if (upstreamError) detail += `, upstream said: ${upstreamError.slice(0, 500)}`;
+          // A rejected plan limit lifts at a known time; say when so retry tooling waits for it.
+          const resetIn = rateLimit?.status === "rejected" && rateLimit.resetsAt ? Math.ceil(rateLimit.resetsAt - Date.now() / 1000) : 0;
+          if (resetIn > 0) detail += `, retry after ${resetIn}s`;
           // Claude Code's native retries are off, so Pi's retry classifier is the
           // only retry left. Word transient failures so it recognizes them.
           if (this.relay.status === 200 && !this.relay.capture.complete && !upstreamError) {
