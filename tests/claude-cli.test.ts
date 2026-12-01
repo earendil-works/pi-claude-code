@@ -717,6 +717,10 @@ for await (const line of input) {
         body: JSON.stringify({messages: [frame.message]}),
       });
       await response.text();
+      // Like Claude Code, report the unified rate limit headers.
+      const status = response.headers.get("anthropic-ratelimit-unified-status");
+      const resetsAt = Number(response.headers.get("anthropic-ratelimit-unified-reset"));
+      if (status) console.log(JSON.stringify({type: "rate_limit_event", rate_limit_info: {status, resetsAt}}));
     } catch {}
   }
   console.log(JSON.stringify({type: "result", subtype: "error_during_execution", is_error: true}));
@@ -800,4 +804,19 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   });
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+test("names the wait when a plan rate limit rejects the turn", async () => {
+  const resetsAt = Math.floor(Date.now() / 1000) + 7200;
+  const limited = await failingUpstreamTurn(async (request, response) => {
+    for await (const _chunk of request);
+    response
+      .writeHead(429, {
+        "content-type": "application/json",
+        "anthropic-ratelimit-unified-status": "rejected",
+        "anthropic-ratelimit-unified-reset": String(resetsAt),
+      })
+      .end(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "This request would exceed your account's rate limit." } }));
+  });
+  assert.match(limited.message, /status 429, .*, retry after 7(19\d|200)s\)$/);
 });
