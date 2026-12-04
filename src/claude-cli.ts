@@ -489,8 +489,8 @@ function childExit(child: ChildProcess): Promise<number> {
   });
 }
 
-export function killProcessTree(child: ChildProcess): void {
-  if (child.exitCode !== null || child.pid === undefined) return;
+export function killProcessTree(child: ChildProcess, signal: NodeJS.Signals = "SIGKILL"): void {
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
   if (process.platform === "win32") {
     const killer = spawn("taskkill", ["/F", "/T", "/PID", String(child.pid)], {
       stdio: "ignore",
@@ -500,14 +500,28 @@ export function killProcessTree(child: ChildProcess): void {
     return;
   }
   try {
-    process.kill(-child.pid, "SIGKILL");
+    process.kill(-child.pid, signal);
   } catch {
     try {
-      child.kill("SIGKILL");
+      child.kill(signal);
     } catch {
       // It exited between the checks.
     }
   }
+}
+
+// Claude Code flushes its OTEL logs/metrics on SIGTERM (about 1-2 s); SIGKILL
+// drops everything buffered since the last export interval.
+const CLAUDE_GRACEFUL_EXIT_MS = 5_000;
+
+/** SIGTERM the worker so telemetry can flush; SIGKILL it if it lingers. */
+export function stopProcessTree(child: ChildProcess, graceMs = CLAUDE_GRACEFUL_EXIT_MS): void {
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
+  if (process.platform === "win32") return killProcessTree(child);
+  killProcessTree(child, "SIGTERM");
+  const timer = setTimeout(() => killProcessTree(child), graceMs);
+  timer.unref?.();
+  child.once("exit", () => clearTimeout(timer));
 }
 
 class AsyncQueue<T> {
@@ -1270,7 +1284,7 @@ class ClaudeProcess {
     this.closed = true;
     this.clearExpiryTimer();
     this.relay.abort();
-    if (this.child.exitCode === null) killProcessTree(this.child);
+    if (this.child.exitCode === null) stopProcessTree(this.child);
   }
 
   private async exitError(fallback: string): Promise<Error> {
@@ -1406,7 +1420,8 @@ export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaude
         void expireProcess(acquired.sessionId!, acquired.worker);
       });
     } else {
-      await discardProcess(acquired);
+      // Don't hold the reply while the worker flushes telemetry and exits.
+      void discardProcess(acquired).catch(() => {});
     }
     return output;
   } catch (error) {
