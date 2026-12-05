@@ -92,6 +92,9 @@ tool execution. In particular, it:
 Tool schemas are normalized for Claude Code. Nullable variants and schema
 composition such as `oneOf`, `allOf`, and `anyOf` may be simplified or removed.
 
+Tool names outside `[A-Za-z0-9_-]{1,50}` get a stable alias in Claude Code's
+inventory and history. Pi receives calls under the original tool name.
+
 Exact mid-conversation tool additions and removals, including prompt-cache
 preservation, work only on supported models. Other cases fall back to the
 current tool state and may lose prompt-cache reuse.

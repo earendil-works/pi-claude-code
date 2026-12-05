@@ -119,7 +119,7 @@ test("builds cache-stable native tool declarations and chronological system chan
     parameters: { type: "object", properties: {} },
   } as unknown as Tool;
   const beta = {
-    name: "beta",
+    name: "beta_".repeat(20),
     description: "beta",
     parameters: { type: "object", properties: {} },
   } as unknown as Tool;
@@ -128,9 +128,9 @@ test("builds cache-stable native tool declarations and chronological system chan
     api: "test",
     provider: "claude-code",
     model: "opus",
-    content: [{ type: "text", text: "one" }],
+    content: [{ type: "toolCall", id: "tool_1", name: beta.name, arguments: {} }],
     usage,
-    stopReason: "stop",
+    stopReason: "toolUse",
     timestamp: 3,
   };
   const messages: Message[] = [
@@ -138,29 +138,34 @@ test("builds cache-stable native tool declarations and chronological system chan
     { role: "user", content: "first", timestamp: 1 },
     { role: "system", content: "beta is available", toolsAdded: [beta], timestamp: 2 },
     assistant,
-    { role: "system", content: "alpha is gone", toolsRemoved: [{ name: "alpha" }], timestamp: 4 },
-    { role: "user", content: "second", timestamp: 5 },
+    { role: "toolResult", toolCallId: "tool_1", toolName: beta.name, content: [{ type: "text", text: "ok" }], isError: false, timestamp: 4 },
+    { role: "system", content: "beta is gone", toolsRemoved: [{ name: beta.name }], timestamp: 5 },
+    { role: "user", content: "second", timestamp: 6 },
   ];
 
+  const betaWireName = prepareTools([beta]).nativeTools[0]!.name;
   const plan = prepareNativeTranscript(messages, true)!;
+  assert.deepEqual(prepareFrames(messages)[1]?.message.content, [
+    { type: "tool_use", id: "tool_1", name: betaWireName, input: {} },
+  ]);
   assert.deepEqual(
     plan.requestTools.map((tool) => [tool.name, tool.defer_loading ?? false]),
     [
       [`${TOOL_PREFIX}alpha`, false],
       ["__pi_deferred_placeholder__", true],
-      [`${TOOL_PREFIX}beta`, true],
+      [betaWireName, true],
     ],
   );
   assert.deepEqual(plan.requestTools[0]?.cache_control, { type: "ephemeral", ttl: "1h" });
   assert.equal(plan.systemInjections[0]?.beforeAssistant, 0);
   assert.deepEqual(plan.systemInjections[0]?.content, [
     { type: "text", text: "beta is available" },
-    { type: "tool_addition", tool: { type: "tool_reference", name: `${TOOL_PREFIX}beta` } },
+    { type: "tool_addition", tool: { type: "tool_reference", name: betaWireName } },
   ]);
   assert.equal(plan.systemInjections[1]?.beforeAssistant, null);
   assert.deepEqual(plan.systemInjections[1]?.content, [
-    { type: "text", text: "alpha is gone" },
-    { type: "tool_removal", tool: { type: "tool_reference", name: `${TOOL_PREFIX}alpha` } },
+    { type: "text", text: "beta is gone" },
+    { type: "tool_removal", tool: { type: "tool_reference", name: betaWireName } },
   ]);
 
   assert.equal(prepareNativeTranscript(messages, false), undefined);
@@ -179,7 +184,7 @@ test("builds cache-stable native tool declarations and chronological system chan
     prepareNativeTranscript(
       [
         ...messages,
-        { role: "system", content: "", toolsAdded: [{ ...alpha, description: "changed" }], timestamp: 6 },
+        { role: "system", content: "", toolsAdded: [{ ...alpha, description: "changed" }], timestamp: 7 },
       ],
       true,
     ),
@@ -303,4 +308,21 @@ test("normalizes foreign tool call ids and drops foreign reasoning before replay
   assert.match(toolUse[1]!.id, /^[a-zA-Z0-9_-]{1,64}$/u);
   assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, toolUse[1]!.id);
   assert.deepEqual(messages, original);
+});
+
+function tool(name: string): Tool {
+  return { name, description: name, parameters: { type: "object", properties: {} } } as unknown as Tool;
+}
+
+test("keeps valid names and aliases long names without conflating shared prefixes", () => {
+  const prefix = "x".repeat(50);
+  const names = [prefix, prefix + "a", prefix.repeat(2), "probe.v2"];
+  const { manifest, nativeTools, piNames } = prepareTools(names.map(tool));
+  assert.equal(manifest[0]?.name, prefix);
+  manifest.forEach(({ name }, i) => {
+    assert.match(name, /^[A-Za-z0-9_-]{1,50}$/u);
+    assert.equal(nativeTools[i]?.name, TOOL_PREFIX + name);
+    assert.equal(piNames.get(name), names[i]);
+  });
+  assert.throws(() => prepareTools([tool("probe"), tool("probe")]), /Duplicate/);
 });

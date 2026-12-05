@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   getDeclaredTools,
   getInitialSystemMessage,
@@ -56,6 +57,13 @@ function sanitizeSurrogates(text: string): string {
 
 function nativeToolUseId(id: string): string {
   return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+}
+
+// Use the same short name in the inventory and replay, independent of tool order.
+function wireToolName(name: string): string {
+  if (/^[A-Za-z0-9_-]{1,50}$/u.test(name)) return name;
+  const digest = createHash("sha256").update(name).digest("hex").slice(0, 8);
+  return `${name.replace(/[^A-Za-z0-9_-]/gu, "_").slice(0, 41)}_${digest}`;
 }
 
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
@@ -178,7 +186,7 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
       blocks.push({
         type: "tool_use",
         id: block.id,
-        name: `${TOOL_PREFIX}${block.name}`,
+        name: `${TOOL_PREFIX}${wireToolName(block.name)}`,
         input: clone(block.arguments) as Record<string, unknown>,
       });
     }
@@ -296,26 +304,26 @@ export interface ToolManifestEntry {
 export function prepareTools(tools: Tool[]): {
   manifest: ToolManifestEntry[];
   nativeTools: Array<Record<string, unknown>>;
-  names: Set<string>;
+  /** Claude Code wire name (without `TOOL_PREFIX`) to the Pi tool name. */
+  piNames: Map<string, string>;
 } {
-  const names = new Set<string>();
+  const piNames = new Map<string, string>();
   const manifest: ToolManifestEntry[] = [];
   const nativeTools: Array<Record<string, unknown>> = [];
 
   for (const tool of tools) {
-    if (!/^[A-Za-z0-9_-]{1,50}$/u.test(tool.name) || names.has(tool.name)) {
-      throw new Error("Claude Code tool names must be unique ASCII identifiers of at most 50 characters");
-    }
-    names.add(tool.name);
+    const wireName = wireToolName(tool.name);
+    if (piNames.has(wireName)) throw new Error(`Duplicate Claude Code tool name: ${wireName}`);
+    piNames.set(wireName, tool.name);
     const schema = normalizeInputSchema(tool.parameters);
-    manifest.push({ name: tool.name, description: tool.description, inputSchema: schema });
+    manifest.push({ name: wireName, description: tool.description, inputSchema: schema });
     nativeTools.push({
-      name: `${TOOL_PREFIX}${tool.name}`,
+      name: `${TOOL_PREFIX}${wireName}`,
       description: tool.description,
       input_schema: schema,
     });
   }
-  return { manifest, nativeTools, names };
+  return { manifest, nativeTools, piNames };
 }
 
 function nativeSystemBlocks(message: SystemMessage): Array<Record<string, unknown>> {
@@ -325,13 +333,13 @@ function nativeSystemBlocks(message: SystemMessage): Array<Record<string, unknow
   for (const tool of message.toolsRemoved ?? []) {
     blocks.push({
       type: "tool_removal",
-      tool: { type: "tool_reference", name: `${TOOL_PREFIX}${tool.name}` },
+      tool: { type: "tool_reference", name: `${TOOL_PREFIX}${wireToolName(tool.name)}` },
     });
   }
   for (const tool of message.toolsAdded ?? []) {
     blocks.push({
       type: "tool_addition",
-      tool: { type: "tool_reference", name: `${TOOL_PREFIX}${tool.name}` },
+      tool: { type: "tool_reference", name: `${TOOL_PREFIX}${wireToolName(tool.name)}` },
     });
   }
   return blocks;
@@ -351,9 +359,9 @@ export function prepareNativeTranscript(
 
   const declared = getDeclaredTools(messages);
   const prepared = prepareTools(declared);
-  const nativeByName = new Map(
-    prepared.nativeTools.map((tool) => [String(tool.name).slice(TOOL_PREFIX.length), tool]),
-  );
+  // Keyed by Pi name: tool changes and replayed calls carry Pi names, while the
+  // wire name may be an alias.
+  const nativeByName = new Map(declared.map((tool, index) => [tool.name, prepared.nativeTools[index]!]));
   const initialNames = new Set(initialTools.map((tool) => tool.name));
   const initialNative = initialTools.map((tool) => structuredClone(nativeByName.get(tool.name)!));
   initialNative.at(-1)!.cache_control = { type: "ephemeral", ttl: "1h" };
