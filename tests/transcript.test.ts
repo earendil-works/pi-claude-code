@@ -304,3 +304,36 @@ test("normalizes foreign tool call ids and drops foreign reasoning before replay
   assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, toolUse[1]!.id);
   assert.deepEqual(messages, original);
 });
+
+test("flattens an error tool result with images to text, as Claude Code sends it", () => {
+  const messages: Message[] = [
+    { role: "user", content: "shoot", timestamp: 1 },
+    {
+      role: "assistant",
+      api: "test",
+      provider: "claude-code",
+      model: "sonnet",
+      content: [{ type: "toolCall", id: "t1", name: "codemode", arguments: {} }],
+      usage,
+      stopReason: "toolUse",
+      timestamp: 2,
+    },
+    {
+      role: "toolResult",
+      toolCallId: "t1",
+      toolName: "codemode",
+      content: [
+        { type: "text", text: "Script failed" },
+        { type: "text", text: "[Image saved to a.jpg]" },
+        { type: "image", data: "a", mimeType: "image/jpeg" },
+        { type: "text", text: "Script error" },
+      ],
+      isError: true,
+      timestamp: 3,
+    },
+  ];
+
+  const result = prepareFrames(messages)[2]?.message.content[0] as { content: unknown; is_error: boolean };
+  assert.equal(result.is_error, true);
+  assert.equal(result.content, "Script failed\n[Image saved to a.jpg]\nScript error");
+});
