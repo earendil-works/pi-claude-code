@@ -146,7 +146,9 @@ function userContent(content: string | (TextContent | ImageContent)[]): unknown[
 
 function toolResultContent(message: ToolResultMessage): string | unknown[] {
   const hasImages = message.content.some((block) => block.type === "image");
-  if (!hasImages) {
+  // Claude Code flattens an error tool result to one text string and drops its
+  // images, so Pi's blocks would no longer line up with the request it sends.
+  if (!hasImages || message.isError) {
     return sanitizeSurrogates(
       message.content
         .filter((block): block is TextContent => block.type === "text")
