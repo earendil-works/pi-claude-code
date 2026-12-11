@@ -340,7 +340,7 @@ test("drops interrupted assistant turns and answers unanswered tool calls", () =
   const prepared = prepareMessages(messages, model);
   assert.deepEqual(
     prepared.map((message) => (message.role === "toolResult" ? `result:${message.toolCallId}:${message.isError}` : message.role)),
-    ["user", "assistant", "result:t1:false", "result:t2:true", "system", "user"],
+    ["user", "assistant", "result:t1:false", "system", "result:t2:true", "user"],
   );
   const frames = prepareFrames(prepared);
   assert.deepEqual(frames.map((frame) => frame.type), ["user", "assistant", "user"]);

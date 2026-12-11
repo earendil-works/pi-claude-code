@@ -59,51 +59,36 @@ function nativeToolUseId(id: string): string {
 }
 
 /**
- * Make the history replayable like pi-ai's transformMessages: drop aborted or
- * errored assistant turns (an interrupted turn may hold a tool call that never
- * ran), drop results for calls that are no longer present, and answer every
- * remaining unanswered call so each tool_use has a tool_result after it.
+ * Like pi-ai's transformMessages: skip aborted or errored assistant turns and
+ * their results, and answer any tool call left without a result.
  */
 function pairToolCalls(messages: Message[]): Message[] {
   const output: Message[] = [];
-  let pending: Array<{ id: string; name: string }> = [];
-  let answered = new Set<string>();
-  let held: Message[] = [];
+  const pending = new Map<string, string>();
   const close = () => {
-    for (const call of pending) {
-      if (answered.has(call.id)) continue;
+    for (const [id, name] of pending) {
       output.push({
         role: "toolResult",
-        toolCallId: call.id,
-        toolName: call.name,
+        toolCallId: id,
+        toolName: name,
         content: [{ type: "text", text: "No result provided" }],
         isError: true,
         timestamp: Date.now(),
       });
     }
-    pending = [];
-    answered = new Set();
-    output.push(...held);
-    held = [];
+    pending.clear();
   };
-
   for (const message of messages) {
-    if (message.role === "assistant") {
-      close();
-      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
-      pending = message.content.filter((block) => block.type === "toolCall");
-      output.push(message);
-    } else if (message.role === "toolResult") {
-      if (!pending.some((call) => call.id === message.toolCallId) || answered.has(message.toolCallId)) continue;
-      answered.add(message.toolCallId);
-      output.push(message);
-    } else if (message.role === "system" && pending.length > 0) {
-      // System updates stay transparent to tool pairing; emit them after the results.
-      held.push(message);
-    } else {
-      close();
-      output.push(message);
+    if (message.role === "toolResult") {
+      if (pending.delete(message.toolCallId)) output.push(message);
+      continue;
     }
+    if (message.role !== "system") close();
+    if (message.role === "assistant") {
+      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+      for (const block of message.content) if (block.type === "toolCall") pending.set(block.id, block.name);
+    }
+    output.push(message);
   }
   close();
   return output;
