@@ -779,30 +779,76 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
   return output;
 }
 
-/** Replace every native user message's content with Pi's canonical content for it. */
-function restoreCanonicalUserContent(messages: NativeRequestMessage[], frames: NativeFrame[]): void {
-  const canonical = frames.filter((frame) => frame.type === "user");
-  const native = messages.filter((message) => message.role === "user");
-  if (native.length !== canonical.length) {
-    throw new Error(
-      `Claude Code request has ${native.length} user messages where Pi's history has ${canonical.length}`,
+/**
+ * Replace every native user message's content with Pi's canonical content for
+ * it. User messages are anchored by the assistant messages around them, since
+ * newer Claude Code builds may drop a replayed user message (notably the first
+ * prompt) and fold its text into the next user message. A dropped message is
+ * restored from Pi's history; folded-in text is not canonical and is dropped.
+ */
+function restoreCanonicalUserContent(messages: NativeRequestMessage[], frames: NativeFrame[]): NativeRequestMessage[] {
+  const canonicalUsers = frames.filter((frame) => frame.type === "user");
+  const nativeUsers = messages.filter((message) => message.role === "user");
+  const canonicalAssistants = frames.length - canonicalUsers.length;
+  const nativeAssistants = messages.filter((message) => message.role === "assistant").length;
+  const mismatch = () =>
+    new Error(
+      nativeUsers.length !== canonicalUsers.length
+        ? `Claude Code request has ${nativeUsers.length} user messages where Pi's history has ${canonicalUsers.length}`
+        : `Claude Code request has ${nativeAssistants} assistant messages where Pi's history has ${canonicalAssistants}`,
     );
+  if (nativeAssistants !== canonicalAssistants) throw mismatch();
+
+  // Canonical user frame that precedes each assistant ordinal (the last key follows the final assistant).
+  const bySegment = new Map<number, { frame: NativeFrame; index: number }>();
+  let ordinal = 0;
+  for (const frame of frames) {
+    if (frame.type === "assistant") ordinal += 1;
+    else bySegment.set(ordinal, { frame, index: bySegment.size });
   }
-  native.forEach((message, index) => {
-    const wire = Array.isArray(message.content)
-      ? message.content
-      : typeof message.content === "string"
-        ? [{ type: "text", text: message.content }]
-        : [];
-    // Keep Claude Code's breakpoint on this message even if it marked a dropped block.
-    const marker = (wire.findLast((block) => isBlock(block) && block.cache_control) as ContentBlock | undefined)
-      ?.cache_control;
-    const content = alignCanonicalContent(canonical[index]!.message.content, wire, `user message ${index}`);
-    if (marker && content.length) {
-      content[content.length - 1] = { ...(content.at(-1) as ContentBlock), cache_control: structuredClone(marker) };
+
+  const output: NativeRequestMessage[] = [];
+  let segment = 0;
+  let segmentStart = 0;
+  let userSeen = false;
+  const closeSegment = () => {
+    const canonical = bySegment.get(segment);
+    if (canonical && !userSeen) {
+      output.splice(segmentStart, 0, { role: "user", content: structuredClone(canonical.frame.message.content) });
     }
-    message.content = content;
-  });
+  };
+
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      closeSegment();
+      output.push(message);
+      segment += 1;
+      segmentStart = output.length;
+      userSeen = false;
+      continue;
+    }
+    if (message.role === "user") {
+      const canonical = bySegment.get(segment);
+      if (!canonical || userSeen) throw mismatch();
+      userSeen = true;
+      const wire = Array.isArray(message.content)
+        ? message.content
+        : typeof message.content === "string"
+          ? [{ type: "text", text: message.content }]
+          : [];
+      // Keep Claude Code's breakpoint on this message even if it marked a dropped block.
+      const marker = (wire.findLast((block) => isBlock(block) && block.cache_control) as ContentBlock | undefined)
+        ?.cache_control;
+      const content = alignCanonicalContent(canonical.frame.message.content, wire, `user message ${canonical.index}`);
+      if (marker && content.length) {
+        content[content.length - 1] = { ...(content.at(-1) as ContentBlock), cache_control: structuredClone(marker) };
+      }
+      message.content = content;
+    }
+    output.push(message);
+  }
+  closeSegment();
+  return output;
 }
 
 function injectNativeSystemMessages(
@@ -857,12 +903,15 @@ export function rewriteInitialRequest(
     messages?: NativeRequestMessage[];
     system?: unknown;
   };
-  let messages = payload.messages;
-  const first = messages?.[0];
+  if (!Array.isArray(payload.messages) || payload.messages.length === 0) {
+    throw new Error("Claude Code request is missing its initial user message");
+  }
+  let messages = restoreCanonicalUserContent(payload.messages, frames);
+  payload.messages = messages;
+  const first = messages[0];
   if (first?.role !== "user" || !Array.isArray(first.content)) {
     throw new Error("Claude Code request is missing its initial user message");
   }
-  if (messages) restoreCanonicalUserContent(messages, frames);
 
   if (initialSystemMessages?.length && messages) {
     let systemEnd = 1;

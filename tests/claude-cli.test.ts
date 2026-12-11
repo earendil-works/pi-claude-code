@@ -226,6 +226,43 @@ test("refuses requests that do not line up with Pi's history", () => {
   );
 });
 
+test("restores a replayed first prompt that Claude Code folded into the final user message", () => {
+  const canonical = [
+    { role: "user", content: [text("list files")] },
+    {
+      role: "assistant",
+      content: [text("ok"), { type: "tool_use", id: "t1", name: "read", input: {} }, { type: "tool_use", id: "t2", name: "read", input: {} }],
+    },
+    {
+      role: "user",
+      content: [
+        { type: "tool_result", tool_use_id: "t1", content: "a" },
+        { type: "tool_result", tool_use_id: "t2", content: "b" },
+      ],
+    },
+    { role: "assistant", content: [{ type: "tool_use", id: "t3", name: "read", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "t3", content: "c" }] },
+  ];
+  const wire = [
+    canonical[1]!,
+    canonical[2]!,
+    { role: "system", content: [] },
+    canonical[3]!,
+    {
+      role: "user",
+      content: [{ type: "tool_result", tool_use_id: "t3", content: "c" }, text("list files"), text(memory)],
+    },
+    { role: "system", content: [text("environment reminder")] },
+  ];
+  const rewritten = rewrite(structuredClone(wire), framesFor(canonical));
+  assert.deepEqual(
+    withoutMarkers(rewritten.filter((message) => message.role !== "system")),
+    withoutMarkers(canonical),
+  );
+  assert.equal(rewritten[0]?.role, "user");
+  assert.equal(rewritten.at(-1)?.role, "system");
+});
+
 test("injects native system history at assistant boundaries", () => {
   const body = {
     system: [
