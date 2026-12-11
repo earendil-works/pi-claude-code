@@ -304,3 +304,49 @@ test("normalizes foreign tool call ids and drops foreign reasoning before replay
   assert.equal((frames[2]?.message.content[0] as { tool_use_id: string }).tool_use_id, toolUse[1]!.id);
   assert.deepEqual(messages, original);
 });
+
+test("drops interrupted assistant turns and answers unanswered tool calls", () => {
+  const model = { id: "sonnet", api: "claude-code-stream-json", provider: "claude-code", input: ["text"] } as unknown as Model<any>;
+  const assistant = (id: string, stopReason: AssistantMessage["stopReason"], ...calls: string[]): AssistantMessage => ({
+    role: "assistant",
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    content: calls.map((call) => ({ type: "toolCall" as const, id: call, name: "bash", arguments: { id } })),
+    usage,
+    stopReason,
+    timestamp: 1,
+  });
+  const result = (id: string): Message => ({
+    role: "toolResult",
+    toolCallId: id,
+    toolName: "bash",
+    content: [{ type: "text", text: id }],
+    isError: false,
+    timestamp: 2,
+  });
+  const messages: Message[] = [
+    { role: "user", content: "go", timestamp: 0 },
+    assistant("a", "toolUse", "t1", "t2"),
+    result("t1"),
+    { role: "system", content: "update", timestamp: 2 },
+    assistant("b", "aborted", "t3"),
+    result("t3"),
+    { role: "user", content: "it works now", timestamp: 3 },
+    assistant("c", "error"),
+  ];
+  const original = structuredClone(messages);
+
+  const prepared = prepareMessages(messages, model);
+  assert.deepEqual(
+    prepared.map((message) => (message.role === "toolResult" ? `result:${message.toolCallId}:${message.isError}` : message.role)),
+    ["user", "assistant", "result:t1:false", "result:t2:true", "system", "user"],
+  );
+  const frames = prepareFrames(prepared);
+  assert.deepEqual(frames.map((frame) => frame.type), ["user", "assistant", "user"]);
+  assert.deepEqual(
+    (frames[2]!.message.content as Array<{ type: string; tool_use_id?: string }>).map((block) => block.tool_use_id ?? block.type),
+    ["t1", "t2", "text"],
+  );
+  assert.deepEqual(messages, original);
+});

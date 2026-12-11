@@ -58,9 +58,60 @@ function nativeToolUseId(id: string): string {
   return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
 
+/**
+ * Make the history replayable like pi-ai's transformMessages: drop aborted or
+ * errored assistant turns (an interrupted turn may hold a tool call that never
+ * ran), drop results for calls that are no longer present, and answer every
+ * remaining unanswered call so each tool_use has a tool_result after it.
+ */
+function pairToolCalls(messages: Message[]): Message[] {
+  const output: Message[] = [];
+  let pending: Array<{ id: string; name: string }> = [];
+  let answered = new Set<string>();
+  let held: Message[] = [];
+  const close = () => {
+    for (const call of pending) {
+      if (answered.has(call.id)) continue;
+      output.push({
+        role: "toolResult",
+        toolCallId: call.id,
+        toolName: call.name,
+        content: [{ type: "text", text: "No result provided" }],
+        isError: true,
+        timestamp: Date.now(),
+      });
+    }
+    pending = [];
+    answered = new Set();
+    output.push(...held);
+    held = [];
+  };
+
+  for (const message of messages) {
+    if (message.role === "assistant") {
+      close();
+      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+      pending = message.content.filter((block) => block.type === "toolCall");
+      output.push(message);
+    } else if (message.role === "toolResult") {
+      if (!pending.some((call) => call.id === message.toolCallId) || answered.has(message.toolCallId)) continue;
+      answered.add(message.toolCallId);
+      output.push(message);
+    } else if (message.role === "system" && pending.length > 0) {
+      // System updates stay transparent to tool pairing; emit them after the results.
+      held.push(message);
+    } else {
+      close();
+      output.push(message);
+    }
+  }
+  close();
+  return output;
+}
+
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
   const toolCallIds = new Map<string, string>();
-  return messages.map((message) => {
+  return pairToolCalls(messages).map((message) => {
     if (message.role === "toolResult") {
       const id = toolCallIds.get(message.toolCallId);
       return id && id !== message.toolCallId ? { ...message, toolCallId: id } : message;
