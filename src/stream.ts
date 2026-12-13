@@ -17,8 +17,8 @@ import {
 } from "@earendil-works/pi-ai";
 import { describeUsageCreditsRejection } from "./billing.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
-import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
-import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
+import { API_ID, nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
+import type { AnthropicStreamEvent, NativeContentBlock, NativeFrame, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
   buildExtraBody,
   getInitialSystemMessages,
@@ -30,6 +30,12 @@ import {
   prepareTools,
   TOOL_PREFIX,
 } from "./transcript.ts";
+
+export interface ClaudeCodePayload {
+  api: typeof API_ID;
+  frames: NativeFrame[];
+  compaction?: { type: "summarize"; instructions?: string };
+}
 
 interface IndexedText {
   type: "text";
@@ -197,6 +203,17 @@ class EventTranslator {
     usage: NativeUsage,
     initialSystemMessages?: unknown[],
   ): void {
+    if (message.id) this.output.responseId = message.id;
+    updateUsage(this.output, this.model, usage);
+    this.output.rawStopReason = message.stop_reason ?? undefined;
+    const block = message.content[0];
+    if (block?.type === "compaction") {
+      // Only a completed, validated compaction reaches here. It isn't an assistant turn to replay.
+      this.output.stopReason = "stop";
+      this.output.diagnostics = [{ type: "claude-code.compaction", timestamp: Date.now(), details: { block } }];
+      this.emitComplete([{ type: "text", text: block.content }]);
+      return;
+    }
     const authoritative = nativeContent(message.content);
     if (!this.sawContentEvent) {
       this.emitComplete(authoritative);
@@ -204,9 +221,6 @@ class EventTranslator {
       throw new Error("Claude Code final response differs from its incremental stream");
     }
 
-    if (message.id) this.output.responseId = message.id;
-    updateUsage(this.output, this.model, usage);
-    this.output.rawStopReason = message.stop_reason ?? undefined;
     const mapped = mapStopReason(message.stop_reason);
     this.output.stopReason = mapped.stopReason;
     this.output.errorMessage = mapped.errorMessage;
@@ -359,7 +373,18 @@ export function streamClaudeCode(
           : ""
         : getCurrentSystemPrompt(transcript.messages);
       const tools = getCurrentTools(transcript.messages);
-      const frames = prepareFrames(transcript.messages);
+      const payload: ClaudeCodePayload = { api: API_ID, frames: prepareFrames(transcript.messages) };
+      const replacement = await options?.onPayload?.(payload, model);
+      const request = (replacement === undefined ? payload : replacement) as ClaudeCodePayload;
+      if (request?.api !== API_ID || !Array.isArray(request.frames) || request.frames.at(-1)?.type !== "user" ||
+          (request.compaction !== undefined && request.compaction?.type !== "summarize")) {
+        throw new Error("Invalid Claude Code request payload");
+      }
+      const { frames, compaction } = request;
+      // A replacement must not turn a history frame into an extra model request.
+      if (frames.some((frame, i) => frame.type === "user" && (frame.shouldQuery === false) !== (i < frames.length - 1))) {
+        throw new Error("Only the final Claude Code user frame may query the model");
+      }
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools);
       const extraBody = buildExtraBody(
@@ -367,6 +392,13 @@ export function streamClaudeCode(
         nativeTranscript?.requestTools ?? preparedTools.nativeTools,
         options,
       );
+      const betas = nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : [];
+      const first = frames[0].message.content[0] as { type?: string } | undefined;
+      if (compaction || first?.type === "compaction") betas.push("compact-2026-09-04");
+      if (compaction) {
+        extraBody.compaction = compaction;
+        extraBody.context_management = null;
+      }
       const translator = new EventTranslator(model, output, stream);
 
       stream.push({ type: "start", partial: output });
@@ -382,9 +414,10 @@ export function streamClaudeCode(
         env: options?.env,
         initialSystemMessages,
         nativeSystemInjections: nativeTranscript?.systemInjections,
-        betas: nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : undefined,
-        sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
-        onEvent: (event) => translator.event(event),
+        betas,
+        sessionId: compaction || options?.cacheRetention === "none" ? undefined : options?.sessionId,
+        onEvent: compaction ? undefined : (event) => translator.event(event),
+        onRejectedUsage: (usage) => updateUsage(output, model, usage),
       });
       translator.finish(response.message, response.usage, response.initialSystemMessages);
       output.providerThinkingLevel = options?.reasoning;
