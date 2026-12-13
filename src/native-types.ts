@@ -3,6 +3,7 @@ import type { RateLimitInfo } from "./billing.ts";
 export type JsonRecord = Record<string, unknown>;
 
 export interface NativeUsage extends JsonRecord {
+  iterations?: (NativeUsage & { type: string })[] | null;
   input_tokens: number;
   output_tokens: number;
   cache_read_input_tokens?: number;
@@ -27,6 +28,7 @@ export interface NativeMessage extends JsonRecord {
 }
 
 export type NativeContentBlock =
+  | { type: "compaction"; content: string; signature: string }
   | { type: "text"; text: string; [key: string]: unknown }
   | { type: "thinking"; thinking: string; signature?: string; [key: string]: unknown }
   | { type: "redacted_thinking"; data: string; [key: string]: unknown }
@@ -76,5 +78,6 @@ export type AnthropicStreamEvent =
       delta: { stop_reason?: string | null; stop_sequence?: string | null; [key: string]: unknown };
       usage?: Partial<NativeUsage>;
     }
+  | { type: "ping" }
   | { type: "message_stop" }
   | { type: "error"; error?: { type?: string; message?: string } };

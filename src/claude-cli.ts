@@ -63,6 +63,8 @@ export interface RunClaudeInput {
   /** Beta features appended to Claude Code's own request header by the turn relay. */
   betas?: string[];
   onEvent?: (event: AnthropicStreamEvent) => void;
+  /** Account for a completed compaction without publishing rejected content. */
+  onRejectedUsage?: (usage: NativeUsage) => void;
   /** Pi session whose linear continuation may reuse a warm Claude process. */
   sessionId?: string;
 }
@@ -942,6 +944,31 @@ function launchPlan(input: RunClaudeInput): ClaudeLaunchPlan {
   };
 }
 
+// Claude Code 2.1.326 treats even a successful on-demand compaction as an
+// unexpected final assistant message. Only this specific error is benign.
+const COMPACTION_DIAGNOSTIC = "[ede_diagnostic] result_type=assistant last_content_type=compaction stop_reason=compaction";
+// Summarize returns the entire signed block at block_start; there are no content deltas.
+const COMPACTION_EVENTS = ["message_start", "content_block_start", "content_block_stop", "message_delta", "message_stop"];
+
+function compactionUsage(usage: NativeUsage | undefined): NativeUsage | undefined {
+  // Anthropic excludes compaction iterations from top-level usage.
+  if (!usage || (usage.iterations != null && !Array.isArray(usage.iterations))) return;
+  const total = { ...usage };
+  for (const step of usage.iterations ?? []) {
+    if (step?.type !== "compaction") continue;
+    total.input_tokens += step.input_tokens;
+    total.output_tokens += step.output_tokens;
+    total.cache_read_input_tokens = (total.cache_read_input_tokens ?? 0) + (step.cache_read_input_tokens ?? 0);
+    total.cache_creation_input_tokens = (total.cache_creation_input_tokens ?? 0) + (step.cache_creation_input_tokens ?? 0);
+    total.cache_creation = {
+      ...total.cache_creation,
+      ephemeral_1h_input_tokens: (total.cache_creation?.ephemeral_1h_input_tokens ?? 0) +
+        (step.cache_creation?.ephemeral_1h_input_tokens ?? 0),
+    };
+  }
+  if (Number.isFinite(total.input_tokens) && Number.isFinite(total.output_tokens)) return total;
+}
+
 class ClaudeProcess {
   busy = false;
   readonly createdAt = Date.now();
@@ -1117,10 +1144,17 @@ class ClaudeProcess {
     if (!this.isAlive()) throw new Error("Claude Code process is no longer available");
     input.signal?.throwIfAborted();
 
+    const summarizing = !!input.extraBody.compaction;
+    let compactionStep = 0;
     let sawMessageStop = false;
     this.delivered = false;
     const deliver = (event: AnthropicStreamEvent) => {
       this.delivered = true;
+      if (summarizing && event.type !== "ping") {
+        const expected = event.type === COMPACTION_EVENTS[compactionStep] &&
+          ((event.type !== "content_block_start" && event.type !== "content_block_stop") || event.index === 0);
+        compactionStep = expected ? compactionStep + 1 : -1;
+      }
       if (event.type === "message_stop") sawMessageStop = true;
       input.onEvent?.(event);
     };
@@ -1174,6 +1208,7 @@ class ClaudeProcess {
           result = event;
           break;
         } else if (event.type === "rate_limit_event") {
+          if (summarizing && rateLimit?.isUsingOverage) continue; // A later status cannot undo a charge.
           if (event.rate_limit_info && typeof event.rate_limit_info === "object") rateLimit = event.rate_limit_info;
         } else if (event.type === "stream_event" && !this.relay.used) {
           deliver(event.event);
@@ -1220,15 +1255,32 @@ class ClaudeProcess {
         );
       }
 
+      if (summarizing) {
+        const block = message.content[0];
+        if (
+          !this.relay.used || this.relay.failure || this.relay.denied || this.relay.capture.error ||
+          rateLimit?.status === "rejected" || nativeError !== undefined ||
+          compactionStep !== COMPACTION_EVENTS.length ||
+          message.stop_reason !== "compaction" || message.content.length !== 1 || block?.type !== "compaction" ||
+          typeof block.content !== "string" || !block.content.trim() ||
+          typeof block.signature !== "string" || !block.signature.trim()
+        ) {
+          throw new Error("Claude Code did not return a complete signed compaction");
+        }
+      } else if (message.content.some((block) => block.type === "compaction")) {
+        throw new Error("Unexpected Claude Code compaction");
+      }
       const nativeFailureHandled = this.relay.denied > 0 || message.stop_reason === "refusal";
       if (nativeError && !nativeFailureHandled) throw new Error(`Claude Code API error: ${nativeError}`);
-      const hasTools = message.content.some((block) => block.type === "tool_use");
-      const maxTurnsBoundary = hasTools && result.subtype === "error_max_turns";
-      if (!maxTurnsBoundary && !nativeFailureHandled && (result.is_error || result.subtype !== "success")) {
+      const expectedBoundary = summarizing
+        ? result.subtype === "error_during_execution" && Array.isArray(result.errors) &&
+          result.errors.length === 1 && result.errors[0] === COMPACTION_DIAGNOSTIC
+        : result.subtype === "error_max_turns" && message.content.some((block) => block.type === "tool_use");
+      if (!expectedBoundary && !nativeFailureHandled && (result.is_error || result.subtype !== "success")) {
         throw new Error(`Claude Code request failed: ${result.subtype ?? "unknown result"}`);
       }
 
-      const usage = message.usage ?? result.usage;
+      const usage = summarizing ? compactionUsage(message.usage) : message.usage ?? result.usage;
       if (!usage || typeof usage.input_tokens !== "number" || typeof usage.output_tokens !== "number") {
         throw new Error("Claude Code response did not include complete token usage");
       }
@@ -1253,6 +1305,16 @@ class ClaudeProcess {
           input.initialSystemMessages ?? deriveInitialSystemMessages(this.relay.originalRequestBody),
         rateLimit,
       };
+    } catch (error) {
+      if (summarizing) {
+        const usage = this.relay.capture.complete && compactionUsage(this.relay.capture.message?.usage);
+        if (usage) input.onRejectedUsage?.(usage);
+        // A failed summary can trigger another request. Preserve a charge even if the CLI exited before result.
+        if (rateLimit?.isUsingOverage === true && !usageCreditsAllowed({ ...process.env, ...input.env })) {
+          throw usageCreditsChargeError(rateLimit);
+        }
+      }
+      throw error;
     } finally {
       input.signal?.removeEventListener("abort", abort);
       this.relay.finishTurn();

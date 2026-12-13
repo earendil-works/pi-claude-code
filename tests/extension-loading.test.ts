@@ -21,5 +21,6 @@ test("loads an installed extension without local peer dependencies", async (t) =
   const registrations = result.runtime.pendingNativeProviderRegistrations;
   assert.equal(registrations.length, 1);
   assert.equal(registrations[0].provider.id, "claude-code");
+  assert.equal(registrations[0].provider.supportsSignedCompaction, true);
   assert.ok(registrations[0].provider.getModels().length > 0);
 });

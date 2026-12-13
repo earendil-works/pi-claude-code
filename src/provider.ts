@@ -39,7 +39,7 @@ export function createClaudeCodeProvider() {
     refresh: "claude-code-external",
     expires: Date.now() + 365 * 24 * 60 * 60 * 1_000,
   });
-  return createProvider({
+  const provider = createProvider({
     id: PROVIDER_ID,
     name: "Claude Code Subscription (Experimental)",
     baseUrl: "process://claude-code",
@@ -109,6 +109,7 @@ export function createClaudeCodeProvider() {
       streamSimple: streamClaudeCode,
     },
   });
+  return Object.assign(provider, { supportsSignedCompaction: true as const });
 }
 
 export { API_ID, PROVIDER_ID };
