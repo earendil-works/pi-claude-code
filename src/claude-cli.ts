@@ -610,13 +610,24 @@ function processEnvironment(
 }
 
 /** Writes a frame stamped with a fresh uuid, which Claude Code echoes back on that frame's result. */
-async function writeFrame(child: ChildProcess, frame: NativeFrame): Promise<string> {
-  if (!child.stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
+export async function writeFrame(child: Pick<ChildProcess, "stdin">, frame: NativeFrame): Promise<string> {
+  const stdin = child.stdin;
+  if (!stdin?.writable) throw new Error("Claude Code stdin closed during history replay");
   const uuid = randomUUID();
-  if (!child.stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`)) {
+  if (!stdin.write(`${JSON.stringify({ ...frame, uuid })}\n`)) {
+    // Whichever event fires first removes the other listener. Left behind, one
+    // listener per backed-up write builds up on a stdin that lives for the session.
     await new Promise<void>((resolve, reject) => {
-      child.stdin!.once("drain", resolve);
-      child.stdin!.once("error", reject);
+      const onDrain = () => {
+        stdin.off("error", onError);
+        resolve();
+      };
+      const onError = (error: Error) => {
+        stdin.off("drain", onDrain);
+        reject(error);
+      };
+      stdin.once("drain", onDrain);
+      stdin.once("error", onError);
     });
   }
   return uuid;
