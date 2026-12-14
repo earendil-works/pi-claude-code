@@ -3,6 +3,7 @@ import * as http from "node:http";
 import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import test from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
@@ -12,6 +13,7 @@ import {
   getClaudeStatus,
   rewriteInitialRequest,
   runClaudeRequest,
+  writeFrame,
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
@@ -800,4 +802,23 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   });
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+test("waiting for a backed-up stdin leaves no listeners behind", async () => {
+  // A stream that reports backpressure on every write and drains when asked.
+  const stdin = new PassThrough({ highWaterMark: 1 });
+  const frame = { type: "user", message: { role: "user", content: "hi" } } as unknown as NativeFrame;
+  for (let i = 0; i < 20; i++) {
+    const written = writeFrame({ stdin } as never, frame);
+    stdin.read();
+    await written;
+  }
+  assert.equal(stdin.listenerCount("error"), 0);
+  assert.equal(stdin.listenerCount("drain"), 0);
+
+  // An error while waiting still rejects, and leaves nothing behind either.
+  const failing = writeFrame({ stdin } as never, frame);
+  stdin.emit("error", new Error("pipe closed"));
+  await assert.rejects(failing, /pipe closed/);
+  assert.equal(stdin.listenerCount("drain"), 0);
 });
