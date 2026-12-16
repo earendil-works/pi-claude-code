@@ -1,6 +1,7 @@
+import { isAbsolute } from "node:path";
 import { createProvider, type AuthContext, type ProviderEnv } from "@earendil-works/pi-ai";
 import { discoverClaudeModels, getClaudeStatus, LOGIN_HINT, POWERSHELL_ENV } from "./claude-cli.ts";
-import { API_ID, CLAUDE_CODE_MODELS, modelFromDiscovery, PROVIDER_ID } from "./model-catalog.ts";
+import { API_ID, createModelCatalog, PROVIDER_ID } from "./model-catalog.ts";
 import { streamClaudeCode } from "./stream.ts";
 
 const PROVIDER_ENV_NAMES = [
@@ -21,17 +22,28 @@ async function providerEnvironment(ctx: AuthContext): Promise<ProviderEnv | unde
   return Object.keys(env).length ? env : undefined;
 }
 
-// Pi resolves provider-scoped settings (such as PI_CLAUDE_CODE_COMMAND) only
-// through auth hooks. Remember the latest values so model discovery and the
-// status command look at the same Claude Code installation as requests do.
-let lastProviderEnv: ProviderEnv | undefined;
-
-/** The environment used to locate and configure Claude Code. */
-export function claudeCodeEnv(): Record<string, string | undefined> {
-  return { ...process.env, ...lastProviderEnv };
-}
-
-export function createClaudeCodeProvider() {
+export function createClaudeCodeProvider(profile?: { name: string; configDir: string }) {
+  if (profile && (
+    !/^[a-z0-9][a-z0-9_-]*$/.test(profile.name) ||
+    typeof profile.configDir !== "string" || !isAbsolute(profile.configDir) || profile.configDir.includes("\0")
+  )) {
+    throw new Error("PI_CLAUDE_CODE_PROFILES requires lowercase profile IDs and absolute config directories");
+  }
+  const id = profile ? `${PROVIDER_ID}-${profile.name}` : PROVIDER_ID;
+  const catalog = createModelCatalog(id);
+  // A shell-wide OAuth token would silently select the same account for every directory.
+  const fixedEnv = profile ? {
+    PI_CLAUDE_CODE_CONFIG_DIR: profile.configDir,
+    CLAUDE_CODE_OAUTH_TOKEN: "",
+    CLAUDE_CODE_OAUTH_REFRESH_TOKEN: "",
+    CLAUDE_CODE_OAUTH_SCOPES: "",
+  } : undefined;
+  // Pi only supplies provider-scoped settings through auth hooks. Keep discovery and status local to this instance.
+  let lastProviderEnv: ProviderEnv | undefined;
+  const claudeCodeEnv = () => ({ ...process.env, ...lastProviderEnv, ...fixedEnv });
+  const checkStatus = (signal?: AbortSignal) => getClaudeStatus(claudeCodeEnv(), signal);
+  const stream: typeof streamClaudeCode = (model, context, options) =>
+    streamClaudeCode(model, context, fixedEnv ? { ...options, env: { ...options?.env, ...fixedEnv } } : options, catalog);
   let discoveredIds: Set<string> | undefined;
   const externalOAuthMarker = () => ({
     type: "oauth" as const,
@@ -39,20 +51,19 @@ export function createClaudeCodeProvider() {
     refresh: "claude-code-external",
     expires: Date.now() + 365 * 24 * 60 * 60 * 1_000,
   });
-  return createProvider({
-    id: PROVIDER_ID,
-    name: "Claude Code Subscription (Experimental)",
+  const provider = createProvider({
+    id,
+    name: profile ? `Claude Code (${profile.name})` : "Claude Code Subscription (Experimental)",
     baseUrl: "process://claude-code",
     auth: {
       apiKey: {
-        name: "Claude Code login",
+        name: profile ? `Claude Code login (${profile.name})` : "Claude Code login",
         // Report the external Claude Code subscription as OAuth-shaped auth so
         // Pi can label list-price accounting as "(sub)". Requests still resolve
         // through this ambient method; credentials remain owned by Claude Code.
         async check({ ctx, signal }) {
-          const providerEnv = await providerEnvironment(ctx);
-          lastProviderEnv = providerEnv;
-          const status = await getClaudeStatus(claudeCodeEnv(), signal);
+          lastProviderEnv = await providerEnvironment(ctx);
+          const status = await checkStatus(signal);
           // Only report the provider as configured when Claude Code is
           // installed and logged in, so Pi hides its models otherwise.
           if (!status.available || !status.loggedIn) return undefined;
@@ -67,7 +78,7 @@ export function createClaudeCodeProvider() {
           lastProviderEnv = providerEnv;
           return {
             auth: { apiKey: "external-process" },
-            env: providerEnv,
+            env: fixedEnv ? { ...providerEnv, ...fixedEnv } : providerEnv,
             source: "Claude Code CLI",
           };
         },
@@ -76,16 +87,19 @@ export function createClaudeCodeProvider() {
       // not the request auth path and never imports Claude Code credentials.
       // Login and logout are handled by the Claude Code CLI itself.
       oauth: {
-        name: "Claude Code subscription (managed by Claude Code)",
+        name: profile ? `Claude Code subscription (${profile.name})` : "Claude Code subscription (managed by Claude Code)",
         isSubscription: true,
         async login() {
+          if (profile) {
+            throw new Error(`Set CLAUDE_CONFIG_DIR to the directory for ${id} and run \`claude auth login\` in a terminal.`);
+          }
           throw new Error(
             "Claude Code manages its own login. Run `claude auth login` in a terminal instead; " +
               "this provider uses it automatically.",
           );
         },
         async refresh(_credential, signal) {
-          const status = await getClaudeStatus(claudeCodeEnv(), signal);
+          const status = await checkStatus(signal);
           if (!status.subscription) throw new Error(status.detail ?? LOGIN_HINT);
           return externalOAuthMarker();
         },
@@ -94,9 +108,9 @@ export function createClaudeCodeProvider() {
         },
       },
     },
-    models: CLAUDE_CODE_MODELS,
+    models: catalog.models,
     async fetchModels({ signal }) {
-      const models = (await discoverClaudeModels(claudeCodeEnv(), signal)).map(modelFromDiscovery);
+      const models = (await discoverClaudeModels(claudeCodeEnv(), signal)).map(catalog.modelFromDiscovery);
       discoveredIds = new Set(models.map((model) => model.id));
       return models;
     },
@@ -104,11 +118,9 @@ export function createClaudeCodeProvider() {
       const ids = discoveredIds;
       return ids ? models.filter((model) => ids.has(model.id)) : models;
     },
-    api: {
-      stream: streamClaudeCode,
-      streamSimple: streamClaudeCode,
-    },
+    api: { stream, streamSimple: stream },
   });
+  return Object.assign(provider, { checkStatus });
 }
 
 export { API_ID, PROVIDER_ID };

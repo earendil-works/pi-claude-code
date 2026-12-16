@@ -22,11 +22,6 @@ export interface DiscoveredClaudeModel {
 const BUILTIN_ANTHROPIC_MODELS: Record<string, Model<"anthropic-messages">> = Object.fromEntries(
   getBuiltinModels("anthropic").map((model) => [model.id, model]),
 );
-const NATIVE_ROUTE_BY_ID = new Map<string, string>();
-const NATIVE_TOOL_CHANGES_BY_ID = new Map<string, boolean>();
-const ADAPTIVE_THINKING_BY_ID = new Map<string, boolean>();
-const DISABLED_THINKING_BY_ID = new Map<string, boolean>();
-
 const FALLBACK_DISCOVERY: DiscoveredClaudeModel[] = [
   {
     value: "default",
@@ -133,62 +128,75 @@ function fromBuiltin(info: DiscoveredClaudeModel, id: string, builtin: Model<"an
   };
 }
 
-/** Convert a Claude Code catalog row into Pi's built-in Anthropic naming and pricing. */
-export function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel {
-  const id = canonicalModelId(info);
-  const builtinId = id === "default" ? withoutContextSuffix(info.resolvedModel || "") : id;
-  const builtin = BUILTIN_ANTHROPIC_MODELS[builtinId];
-  NATIVE_ROUTE_BY_ID.set(id, info.value);
-  NATIVE_TOOL_CHANGES_BY_ID.set(id, builtin?.compat?.supportsMidConvoToolChanges === true);
-  ADAPTIVE_THINKING_BY_ID.set(id, info.supportsAdaptiveThinking === true);
-  DISABLED_THINKING_BY_ID.set(
-    id,
-    // Pi marks models that reject `thinking.type: disabled` with `off: null`. Unknown
-    // adaptive models are assumed to be newer and therefore unable to disable thinking.
-    builtin ? builtin.thinkingLevelMap?.off !== null : info.supportsAdaptiveThinking !== true,
-  );
-  return builtin ? fromBuiltin(info, id, builtin) : fallbackModel(info, id);
+export function createModelCatalog(provider: string) {
+  const nativeRoutes = new Map<string, string>();
+  const nativeToolChanges = new Map<string, boolean>();
+  const adaptiveThinking = new Map<string, boolean>();
+  const disabledThinking = new Map<string, boolean>();
+
+  /** Convert a Claude Code catalog row into Pi's built-in Anthropic naming and pricing. */
+  function modelFromDiscovery(info: DiscoveredClaudeModel): ClaudeCodeModel {
+    const id = canonicalModelId(info);
+    const builtinId = id === "default" ? withoutContextSuffix(info.resolvedModel || "") : id;
+    const builtin = BUILTIN_ANTHROPIC_MODELS[builtinId];
+    nativeRoutes.set(id, info.value);
+    nativeToolChanges.set(id, builtin?.compat?.supportsMidConvoToolChanges === true);
+    adaptiveThinking.set(id, info.supportsAdaptiveThinking === true);
+    disabledThinking.set(
+      id,
+      // Pi marks models that reject `thinking.type: disabled` with `off: null`. Unknown
+      // adaptive models are assumed to be newer and therefore unable to disable thinking.
+      builtin ? builtin.thinkingLevelMap?.off !== null : info.supportsAdaptiveThinking !== true,
+    );
+    const model = builtin ? fromBuiltin(info, id, builtin) : fallbackModel(info, id);
+    return { ...model, provider };
+  }
+
+  const models: ClaudeCodeModel[] = FALLBACK_DISCOVERY.map(modelFromDiscovery);
+
+  function nativeModel(model: string): string {
+    const direct = nativeRoutes.get(model);
+    if (direct) return direct;
+    if (model === "default") return model;
+    const canonical = canonicalRoute(model);
+    return model.endsWith("[1m]") ? `${canonical}[1m]` : canonical;
+  }
+
+  function canonicalRoute(model: string): string {
+    const withoutSuffix = withoutContextSuffix(model);
+    return ALIASES[withoutSuffix] ?? withoutSuffix;
+  }
+
+  /** Whether Claude Code reports adaptive thinking for this model. Unknown models are assumed to support it. */
+  function supportsAdaptiveThinking(model: string): boolean {
+    const canonical = canonicalRoute(model);
+    return adaptiveThinking.get(model) ?? adaptiveThinking.get(canonical) ?? true;
+  }
+
+  /** Whether the API accepts `thinking: { type: "disabled" }` for this model. */
+  function supportsDisabledThinking(model: string): boolean {
+    const canonical = canonicalRoute(model);
+    const known = disabledThinking.get(model) ?? disabledThinking.get(canonical);
+    if (known !== undefined) return known;
+    const builtin = BUILTIN_ANTHROPIC_MODELS[canonical];
+    return builtin ? builtin.thinkingLevelMap?.off !== null : !supportsAdaptiveThinking(model);
+  }
+
+  /** Whether Anthropic currently accepts native mid-conversation tool blocks for this route. */
+  function supportsNativeToolChanges(model: string): boolean {
+    const canonical = canonicalRoute(model);
+    return (
+      nativeToolChanges.get(model) ??
+      nativeToolChanges.get(canonical) ??
+      BUILTIN_ANTHROPIC_MODELS[canonical]?.compat?.supportsMidConvoToolChanges === true
+    );
+  }
+
+  return { models, modelFromDiscovery, nativeModel, supportsAdaptiveThinking, supportsDisabledThinking, supportsNativeToolChanges };
 }
 
-export const CLAUDE_CODE_MODELS: ClaudeCodeModel[] = FALLBACK_DISCOVERY.map(modelFromDiscovery);
-
-export function nativeModel(model: string): string {
-  const direct = NATIVE_ROUTE_BY_ID.get(model);
-  if (direct) return direct;
-  if (model === "default") return model;
-  const canonical = canonicalRoute(model);
-  return model.endsWith("[1m]") ? `${canonical}[1m]` : canonical;
-}
-
-function canonicalRoute(model: string): string {
-  const withoutSuffix = withoutContextSuffix(model);
-  return ALIASES[withoutSuffix] ?? withoutSuffix;
-}
-
-/** Whether Claude Code reports adaptive thinking for this model. Unknown models are assumed to support it. */
-export function supportsAdaptiveThinking(model: string): boolean {
-  const canonical = canonicalRoute(model);
-  return ADAPTIVE_THINKING_BY_ID.get(model) ?? ADAPTIVE_THINKING_BY_ID.get(canonical) ?? true;
-}
-
-/** Whether the API accepts `thinking: { type: "disabled" }` for this model. */
-export function supportsDisabledThinking(model: string): boolean {
-  const canonical = canonicalRoute(model);
-  const known = DISABLED_THINKING_BY_ID.get(model) ?? DISABLED_THINKING_BY_ID.get(canonical);
-  if (known !== undefined) return known;
-  const builtin = BUILTIN_ANTHROPIC_MODELS[canonical];
-  return builtin ? builtin.thinkingLevelMap?.off !== null : !supportsAdaptiveThinking(model);
-}
-
-/** Whether Anthropic currently accepts native mid-conversation tool blocks for this route. */
-export function supportsNativeToolChanges(model: string): boolean {
-  const canonical = canonicalRoute(model);
-  return (
-    NATIVE_TOOL_CHANGES_BY_ID.get(model) ??
-    NATIVE_TOOL_CHANGES_BY_ID.get(canonical) ??
-    BUILTIN_ANTHROPIC_MODELS[canonical]?.compat?.supportsMidConvoToolChanges === true
-  );
-}
+export const defaultCatalog = createModelCatalog(PROVIDER_ID);
+export const { models: CLAUDE_CODE_MODELS, modelFromDiscovery, nativeModel, supportsNativeToolChanges } = defaultCatalog;
 
 export function modelForDiscoveredRoute(route: string, label?: string): ClaudeCodeModel | undefined {
   const canonical = withoutContextSuffix(ALIASES[withoutContextSuffix(route)] ?? route);

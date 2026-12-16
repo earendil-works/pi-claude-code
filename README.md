@@ -72,6 +72,32 @@ These environment variables are optional:
   `PI_CLAUDE_CODE_COMMAND` (default: `pwsh` when installed, otherwise
   `powershell.exe`).
 
+### Named profiles
+
+To keep two Claude Code logins available without changing the default, sign
+in with the CLI in a separate directory. Then start Pi with a JSON object
+mapping profile names to **absolute** directories. For example, on macOS or Linux:
+
+```sh
+CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude auth login
+export PI_CLAUDE_CODE_PROFILES='{"work":"/absolute/path/to/.claude-work"}'
+pi
+```
+
+Replace the example path with the directory you signed in to. Use lowercase
+letters, digits, hyphens and underscores; start with a letter or digit.
+Select `claude-code-work` in `/model`. The original `claude-code` provider still
+uses your usual login. `/claude-code-status` checks the selected profile, or
+the default if you're using another provider. Each profile adds its own CLI
+status and model discovery checks.
+
+Claude Code handles sign-in and token renewal. You don't need to copy OAuth
+tokens into Pi or change your shell's default Claude login. Named profiles
+ignore shell-wide Claude Code OAuth tokens. Use a distinct
+directory for each profile. **Pi still owns the conversation**: switching
+profiles can send the existing conversation and tool results to the next
+account. Start a new session when crossing workspace boundaries.
+
 ### Windows
 
 npm installs Claude Code as `claude.cmd` (and a `claude.ps1` for PowerShell).
@@ -111,13 +137,19 @@ of the discovery settings.
 ## Usage and billing
 
 Requests made through this extension count against your Claude subscription's
-usage quota and rate limits, the same as any other Claude Code usage. The
+usage quota and rate limits when Anthropic accepts the request on your plan. The
 extension does not give you separate or unlimited usage.
 
 The extension ignores `ANTHROPIC_API_KEY` in Claude Code child processes without
 changing your environment. To avoid silently changing how you're authenticated
 or billed, it still rejects auth-token, proxy, Bedrock, Vertex, or Foundry
 overrides for Claude Code.
+
+[Anthropic may bill third-party traffic separately](https://support.claude.com/en/articles/13189465).
+By default, if Claude Code reports a charge to usage credits, the extension
+stops with a billing error. This happens **after** a charge may have occurred;
+it isn't a spending cap. Disable usage credits on each account if you don't
+want to pay for extra usage.
 
 ## Limitations
 
