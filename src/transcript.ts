@@ -13,7 +13,7 @@ import {
   type Tool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
-import { supportsAdaptiveThinking, supportsDisabledThinking } from "./model-catalog.ts";
+import { defaultCatalog } from "./model-catalog.ts";
 import type { NativeContentBlock, NativeFrame, NativeMessage } from "./native-types.ts";
 
 export const TOOL_PREFIX = "mcp__pi__";
@@ -391,16 +391,17 @@ export function buildExtraBody(
   modelId: string,
   nativeTools: Array<Record<string, unknown>>,
   options?: SimpleStreamOptions,
+  catalog = defaultCatalog,
 ): Record<string, unknown> {
   const body: Record<string, unknown> = { tools: nativeTools };
   if (options?.maxTokens !== undefined) body.max_tokens = options.maxTokens;
 
   if (options?.reasoning) {
-    if (supportsAdaptiveThinking(modelId)) body.thinking = { type: "adaptive", display: "summarized" };
+    if (catalog.supportsAdaptiveThinking(modelId)) body.thinking = { type: "adaptive", display: "summarized" };
     body.output_config = {
       effort: options.reasoning === "minimal" ? "low" : options.reasoning,
     };
-  } else if (!supportsDisabledThinking(modelId)) {
+  } else if (!catalog.supportsDisabledThinking(modelId)) {
     // Models such as Opus 5.5 reject `disabled`; use the lowest adaptive effort instead.
     body.thinking = { type: "adaptive" };
     body.output_config = { effort: "low" };

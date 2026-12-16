@@ -72,6 +72,49 @@ These environment variables are optional:
   `PI_CLAUDE_CODE_COMMAND` (default: `pwsh` when installed, otherwise
   `powershell.exe`).
 
+### Named profiles
+
+To add a login without changing the default, sign in with the CLI in a
+separate directory. For example, on macOS or Linux:
+
+```sh
+CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude auth login
+```
+
+Create `claude-code.json` in Pi's agent directory (normally `~/.pi/agent/`):
+
+```json
+{
+  "includeDefault": true,
+  "profiles": {
+    "work": "~/.claude-work"
+  }
+}
+```
+
+Use absolute paths or `~/` for the current user's home directory. Names start
+with a lowercase letter or digit and may also contain hyphens and underscores.
+Only the user-level file is read, never a project file. To override the whole
+map for one run, set `PI_CLAUDE_CODE_PROFILES` to a JSON object such as
+`{"test":"~/.claude-test"}` or `{}` to disable extra profiles.
+
+By default Pi also registers `claude-code` for your usual CLI login. Set
+`"includeDefault": false` to register only named profiles. The environment
+override replaces only the profile map, not this flag. With the default
+disabled and no profiles, Pi registers no Claude Code providers.
+
+Start Pi or run `/reload`, then select `claude-code-work` in `/model`. Profiles
+without a login are unavailable. Each configured directory adds its own CLI
+status and discovery checks. `/claude-code-status` checks the selected profile.
+From another provider it checks the default only if enabled.
+
+Claude Code handles sign-in and token renewal. You don't need to copy OAuth
+tokens into Pi or change your shell's default Claude login. Named profiles
+ignore shell-wide Claude Code OAuth tokens. Use a distinct directory for
+each profile. **Pi still owns the conversation**: switching
+profiles can send the existing conversation and tool results to the next
+account. Start a new session when crossing workspace boundaries.
+
 ### Windows
 
 npm installs Claude Code as `claude.cmd` (and a `claude.ps1` for PowerShell).
@@ -111,13 +154,19 @@ of the discovery settings.
 ## Usage and billing
 
 Requests made through this extension count against your Claude subscription's
-usage quota and rate limits, the same as any other Claude Code usage. The
+usage quota and rate limits when Anthropic accepts the request on your plan. The
 extension does not give you separate or unlimited usage.
 
 The extension ignores `ANTHROPIC_API_KEY` in Claude Code child processes without
 changing your environment. To avoid silently changing how you're authenticated
 or billed, it still rejects auth-token, proxy, Bedrock, Vertex, or Foundry
 overrides for Claude Code.
+
+[Anthropic may bill third-party traffic separately](https://support.claude.com/en/articles/13189465).
+By default, if Claude Code reports a charge to usage credits, the extension
+stops with a billing error. This happens **after** a charge may have occurred;
+it isn't a spending cap. Disable usage credits on each account if you don't
+want to pay for extra usage.
 
 ## Limitations
 

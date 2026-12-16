@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   CLAUDE_CODE_MODELS,
+  createModelCatalog,
   modelFromDiscovery,
   nativeModel,
   supportsNativeToolChanges,
@@ -25,6 +26,17 @@ test("fallback catalog matches Claude Code's selectable model families", () => {
   assert.equal(supportsNativeToolChanges("claude-opus-5-5"), true);
   assert.equal(supportsNativeToolChanges("claude-fable-5-1"), true);
   assert.equal(supportsNativeToolChanges("claude-sonnet-5"), false);
+});
+
+test("profiles can resolve the same model ID to different routes and capabilities", () => {
+  const work = createModelCatalog("claude-code-work");
+  const home = createModelCatalog("claude-code-home");
+  const row = { value: "private", resolvedModel: "claude-sonnet-5", displayName: "Private", description: "" };
+  assert.equal(work.modelFromDiscovery(row).provider, "claude-code-work");
+  assert.equal(work.nativeModel(row.resolvedModel), "private");
+  assert.equal(home.nativeModel(row.resolvedModel), "sonnet");
+  assert.equal(work.supportsAdaptiveThinking(row.resolvedModel), false);
+  assert.equal(home.supportsAdaptiveThinking(row.resolvedModel), true);
 });
 
 test("maps discovered aliases to stable canonical Pi model ids", () => {
