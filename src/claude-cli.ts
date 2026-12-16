@@ -756,6 +756,9 @@ function alignCanonicalContent(canonical: unknown[], wire: unknown[], where: str
   let cursor = 0;
   for (const block of canonical) {
     if (!isBlock(block)) throw new Error(`Claude Code request has an invalid canonical block in ${where}`);
+    // Claude Code drops empty text, such as the text of an image sent without a
+    // caption, so matching it would consume a later block it added instead.
+    if (block.type === "text" && block.text === "") continue;
     const index = wire.findIndex(
       (candidate, position) =>
         position >= cursor &&

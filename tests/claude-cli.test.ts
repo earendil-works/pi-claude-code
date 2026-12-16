@@ -178,6 +178,16 @@ test("strips reminder blocks from text-array tool results and keeps Claude Code'
   ]);
 });
 
+test("keeps an image sent with empty text, which Claude Code drops the text of", () => {
+  const image = { type: "image", source: { type: "base64", media_type: "image/jpeg", data: "photo" } };
+  // Pi keeps the empty text block of an image-only message; Claude Code sends only the image.
+  const rewritten = rewrite(
+    [{ role: "user", content: [image, text(memory)] }],
+    framesFor([{ role: "user", content: [text(""), image] }]),
+  );
+  assert.deepEqual(rewritten[0]?.content, [image]);
+});
+
 test("keeps user-authored reminder-like text and ordinary output unchanged", () => {
   const canonical = [
     { role: "user", content: [text("<system-reminder>mine</system-reminder>"), text("inspect")] },
