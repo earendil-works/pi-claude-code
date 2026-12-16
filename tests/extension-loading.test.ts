@@ -72,6 +72,29 @@ test("registers independent named logins without overriding the default", async 
   assert.equal(override.runtime.pendingNativeProviderRegistrations[1].provider.id, "claude-code-other");
 });
 
+test("can omit the default login even with a profile override", async (t) => {
+  const dir = await isolatedAgentDir(t);
+  const path = fileURLToPath(new URL("../src/index.ts", import.meta.url));
+  const config = join(dir, "claude-code.json");
+  await writeFile(config, JSON.stringify({ includeDefault: "false" }));
+  assert.match((await loadExtensions([path], dir)).errors[0].error, /boolean includeDefault/);
+
+  await writeFile(config, JSON.stringify({ includeDefault: false, profiles: { work: dir } }));
+  const result = await loadExtensions([path], dir);
+  assert.deepEqual(result.errors, []);
+  const registrations: { provider: Provider }[] = result.runtime.pendingNativeProviderRegistrations;
+  assert.deepEqual(registrations.map(({ provider }) => provider.id), ["claude-code-work"]);
+  const status = result.extensions[0].commands.get("claude-code-status");
+  let notice = "";
+  await status.handler("", { ui: { notify: (message: string) => { notice = message; } } });
+  assert.match(notice, /Select a Claude Code profile/);
+
+  process.env.PI_CLAUDE_CODE_PROFILES = "{}";
+  const empty = await loadExtensions([path], dir);
+  assert.deepEqual(empty.errors, []);
+  assert.equal(empty.runtime.pendingNativeProviderRegistrations.length, 0);
+});
+
 test("loads an installed extension without local peer dependencies", async (t) => {
   const directory = await isolatedAgentDir(t);
   await cp(new URL("../src/", import.meta.url), join(directory, "src"), { recursive: true });

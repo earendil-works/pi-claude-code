@@ -85,6 +85,7 @@ Create `claude-code.json` in Pi's agent directory (normally `~/.pi/agent/`):
 
 ```json
 {
+  "includeDefault": true,
   "profiles": {
     "work": "~/.claude-work"
   }
@@ -97,11 +98,15 @@ Only the user-level file is read, never a project file. To override the whole
 map for one run, set `PI_CLAUDE_CODE_PROFILES` to a JSON object such as
 `{"test":"~/.claude-test"}` or `{}` to disable extra profiles.
 
-Start Pi or run `/reload`, then select `claude-code-work` in `/model`. The
-original `claude-code` provider still uses your usual login. Profiles without
-a login are unavailable. Each configured directory adds its own CLI status
-and discovery checks. `/claude-code-status` checks the selected profile, or
-the default if you're using another provider.
+By default Pi also registers `claude-code` for your usual CLI login. Set
+`"includeDefault": false` to register only named profiles. The environment
+override replaces only the profile map, not this flag. With the default
+disabled and no profiles, Pi registers no Claude Code providers.
+
+Start Pi or run `/reload`, then select `claude-code-work` in `/model`. Profiles
+without a login are unavailable. Each configured directory adds its own CLI
+status and discovery checks. `/claude-code-status` checks the selected profile.
+From another provider it checks the default only if enabled.
 
 Claude Code handles sign-in and token renewal. You don't need to copy OAuth
 tokens into Pi or change your shell's default Claude login. Named profiles
