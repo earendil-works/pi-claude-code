@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { createProvider, type AuthContext, type ProviderEnv } from "@earendil-works/pi-ai";
 import { discoverClaudeModels, getClaudeStatus, LOGIN_HINT, POWERSHELL_ENV } from "./claude-cli.ts";
@@ -27,7 +28,7 @@ export function createClaudeCodeProvider(profile?: { name: string; configDir: st
     !/^[a-z0-9][a-z0-9_-]*$/.test(profile.name) ||
     typeof profile.configDir !== "string" || !isAbsolute(profile.configDir) || profile.configDir.includes("\0")
   )) {
-    throw new Error("PI_CLAUDE_CODE_PROFILES requires lowercase profile IDs and absolute config directories");
+    throw new Error("Claude Code profiles require lowercase IDs and absolute config directories");
   }
   const id = profile ? `${PROVIDER_ID}-${profile.name}` : PROVIDER_ID;
   const catalog = createModelCatalog(id);
@@ -62,6 +63,8 @@ export function createClaudeCodeProvider(profile?: { name: string; configDir: st
         // Pi can label list-price accounting as "(sub)". Requests still resolve
         // through this ambient method; credentials remain owned by Claude Code.
         async check({ ctx, signal }) {
+          // Probing an unconfigured profile can create its directory on a new machine.
+          if (profile && !existsSync(profile.configDir)) return undefined;
           lastProviderEnv = await providerEnvironment(ctx);
           const status = await checkStatus(signal);
           // Only report the provider as configured when Claude Code is
@@ -110,6 +113,7 @@ export function createClaudeCodeProvider(profile?: { name: string; configDir: st
     },
     models: catalog.models,
     async fetchModels({ signal }) {
+      if (profile && !existsSync(profile.configDir)) return [];
       const models = (await discoverClaudeModels(claudeCodeEnv(), signal)).map(catalog.modelFromDiscovery);
       discoveredIds = new Set(models.map((model) => model.id));
       return models;

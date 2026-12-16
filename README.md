@@ -74,27 +74,39 @@ These environment variables are optional:
 
 ### Named profiles
 
-To keep two Claude Code logins available without changing the default, sign
-in with the CLI in a separate directory. Then start Pi with a JSON object
-mapping profile names to **absolute** directories. For example, on macOS or Linux:
+To add a login without changing the default, sign in with the CLI in a
+separate directory. For example, on macOS or Linux:
 
 ```sh
 CLAUDE_CONFIG_DIR="$HOME/.claude-work" claude auth login
-export PI_CLAUDE_CODE_PROFILES='{"work":"/absolute/path/to/.claude-work"}'
-pi
 ```
 
-Replace the example path with the directory you signed in to. Use lowercase
-letters, digits, hyphens and underscores; start with a letter or digit.
-Select `claude-code-work` in `/model`. The original `claude-code` provider still
-uses your usual login. `/claude-code-status` checks the selected profile, or
-the default if you're using another provider. Each profile adds its own CLI
-status and model discovery checks.
+Create `claude-code.json` in Pi's agent directory (normally `~/.pi/agent/`):
+
+```json
+{
+  "profiles": {
+    "work": "~/.claude-work"
+  }
+}
+```
+
+Use absolute paths or `~/` for the current user's home directory. Names start
+with a lowercase letter or digit and may also contain hyphens and underscores.
+Only the user-level file is read, never a project file. To override the whole
+map for one run, set `PI_CLAUDE_CODE_PROFILES` to a JSON object such as
+`{"test":"~/.claude-test"}` or `{}` to disable extra profiles.
+
+Start Pi or run `/reload`, then select `claude-code-work` in `/model`. The
+original `claude-code` provider still uses your usual login. Profiles without
+a login are unavailable. Each configured directory adds its own CLI status
+and discovery checks. `/claude-code-status` checks the selected profile, or
+the default if you're using another provider.
 
 Claude Code handles sign-in and token renewal. You don't need to copy OAuth
 tokens into Pi or change your shell's default Claude login. Named profiles
-ignore shell-wide Claude Code OAuth tokens. Use a distinct
-directory for each profile. **Pi still owns the conversation**: switching
+ignore shell-wide Claude Code OAuth tokens. Use a distinct directory for
+each profile. **Pi still owns the conversation**: switching
 profiles can send the existing conversation and tool results to the next
 account. Start a new session when crossing workspace boundaries.
 
