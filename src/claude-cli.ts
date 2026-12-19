@@ -859,8 +859,12 @@ export function rewriteInitialRequest(
   };
   let messages = payload.messages;
   const first = messages?.[0];
+  if (first?.role === "user" && typeof first.content === "string") {
+    first.content = [{ type: "text", text: first.content }];
+  }
   if (first?.role !== "user" || !Array.isArray(first.content)) {
-    throw new Error("Claude Code request is missing its initial user message");
+    const shape = first ? `${first.role} with ${Array.isArray(first.content) ? "array" : typeof first.content} content` : "no messages";
+    throw new Error(`Claude Code request is missing its initial user message (first message: ${shape})`);
   }
   if (messages) restoreCanonicalUserContent(messages, frames);
 

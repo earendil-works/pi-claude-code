@@ -801,3 +801,16 @@ test("reports upstream 5xx as retryable and keeps 4xx non-retryable", async () =
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 400.*upstream said: bad request/);
   assert.equal(invalid.retryable, false);
 });
+
+test("accepts a first user message whose wire content is a plain string", () => {
+  const frames = framesFor([{ role: "user", content: [text("explain this")] }]);
+  const rewritten = rewrite([{ role: "user", content: "explain this" }], frames);
+  assert.deepEqual(withoutMarkers(rewritten), [{ role: "user", content: [text("explain this")] }]);
+});
+
+test("names the first message shape when the initial user message is missing", () => {
+  assert.throws(
+    () => rewrite([{ role: "system", content: [text("x")] }], []),
+    /missing its initial user message \(first message: system with array content\)/,
+  );
+});
