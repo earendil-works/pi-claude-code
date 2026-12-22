@@ -7,6 +7,7 @@ import test from "node:test";
 import { isRetryableAssistantError, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   cachedClaudeProcessCount,
+  captureProcess,
   closeClaudeProcesses,
   discoverClaudeModels,
   getClaudeStatus,
@@ -613,6 +614,15 @@ for (const key of [
     );
   });
 }
+
+test("captures output that arrives after the command's exit event", async () => {
+  const late = "setTimeout(() => process.stdout.write('late output'), 200)";
+  const script = `require("node:child_process").spawn(process.execPath, ["-e", ${JSON.stringify(late)}], { stdio: "inherit" }).unref()`;
+  const env = Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => !!entry[1]));
+  const result = await captureProcess(process.execPath, ["-e", script], env);
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout, "late output");
+});
 
 test("runs a request through a stream-json Claude executable with an inherited API key", async () => {
   const root = await mkdtemp(join(tmpdir(), "pi-claude-code-test-"));

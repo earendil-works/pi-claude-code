@@ -181,11 +181,19 @@ export async function captureProcess(
   child.stdout?.on("data", (chunk: string) => (stdout = (stdout + chunk).slice(-1_000_000)));
   child.stderr?.on("data", (chunk: string) => (stderr = (stderr + chunk).slice(-65_536)));
 
-  const abort = () => killProcessTree(child);
+  const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+  const abort = () => {
+    killProcessTree(child);
+    // A descendant can hold the pipes open after the command itself exited.
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+  };
   signal?.addEventListener("abort", abort, { once: true });
   const timer = setTimeout(abort, timeoutMs);
   try {
     const code = await childExit(child);
+    // "exit" can fire before the pipes are drained; "close" fires after both ended.
+    await closed;
     signal?.throwIfAborted();
     return { code, stdout, stderr };
   } finally {
