@@ -531,7 +531,8 @@ test("keeps four breakpoints when a system update follows Claude Code's marked u
   // The previous query ("two") and the final message keep the conversation markers.
   const messages = rewritten.messages as Array<{ role: string; content: unknown }>;
   const marked = messages.flatMap((message, index) => (count(message.content) ? [index] : []));
-  assert.deepEqual(marked, [messages.findIndex((message) => contentHas(message, "two")), messages.length - 1]);
+  // #35: the final breakpoint sits on the newest non-system message ("three").
+  assert.deepEqual(marked, [messages.findIndex((message) => contentHas(message, "two")), messages.findIndex((message) => contentHas(message, "three"))]);
 });
 
 function contentHas(message: { content: unknown }, text: string): boolean {
@@ -1038,7 +1039,8 @@ test("keeps four breakpoints when Pi history follows Claude Code's marked system
   const markers = JSON.stringify(out).split('"cache_control":{').length - 1;
   assert.ok(markers <= 4, `found ${markers} cache_control markers`);
   assert.ok(out.messages[1]!.content[0]!.cache_control, "environment keeps its marker");
-  assert.ok(out.messages.at(-1)!.content.at(-1)!.cache_control, "final message is marked");
+  // #35: the final breakpoint sits on the newest non-system message, not a trailing system message.
+  assert.ok(out.messages.findLast((message) => message.role !== "system")!.content.at(-1)!.cache_control, "newest non-system message is marked");
   const call = out.messages.find((message) => message.role === "assistant")!.content[0] as { input: Block };
   assert.deepEqual(call.input, { cache_control: "no-store" }, "a tool argument named cache_control is kept");
 });
