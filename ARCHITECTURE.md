@@ -50,8 +50,12 @@ to the assistant message as a `claude-code.rate-limit` diagnostic.
 Linear conversations may reuse a warm Claude Code process. Only exact linear
 continuations reuse one. Branches, edits, configuration changes, errors, and
 tool-use boundaries fall back to a fresh process, which replays Pi's full
-conversation. At most two processes are retained, and no process is retained
-for more than five minutes.
+conversation. After a tool-use boundary, the tainted worker is discarded and a
+clean replacement is pre-warmed and pre-replayed in the background while Pi
+executes the tool(s), so the follow-up turn sends only the new tool result. At
+most two processes (cached and pre-warming combined) are retained, and no
+process is retained for more than five minutes. The local turn relay also shares
+a keep-alive upstream connection pool across turns and freshly spawned workers.
 
 ## Local turn relay
 
