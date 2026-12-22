@@ -99,6 +99,13 @@ tool execution. In particular, it:
 - ties cancellation to the active upstream socket as well as the Claude Code
   process.
 
+## Refusals
+
+When a safety classifier refuses a request, the relay blocks Claude Code's
+fallback retry and the turn ends with an error that includes the API's
+`stop_details` category and explanation when available, omitting any text that
+would trigger Pi's retry or overflow classifiers.
+
 ## Tool schemas
 
 Tool schemas are normalized for Claude Code. Nullable variants and schema

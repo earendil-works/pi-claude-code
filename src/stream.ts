@@ -6,6 +6,8 @@ import {
   getCurrentTools,
   getInitialSystemMessage,
   getSystemMessageText,
+  isContextOverflow,
+  isRetryableAssistantError,
   type AssistantMessage,
   type AssistantMessageEventStream,
   type Model,
@@ -18,7 +20,7 @@ import {
 import { describeUsageCreditsRejection } from "./billing.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
 import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
-import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
+import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage, StopDetails } from "./native-types.ts";
 import {
   buildExtraBody,
   getInitialSystemMessages,
@@ -59,7 +61,30 @@ function emptyUsage(): AssistantMessage["usage"] {
   };
 }
 
-function mapStopReason(reason: string | null | undefined): {
+const BASE_REFUSAL_MESSAGE = "The model refused to complete the request";
+
+function trimNonEmpty(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function isSafeRefusalMessage(errorMessage: string): boolean {
+  const candidate = { stopReason: "error", errorMessage } as AssistantMessage;
+  return !isRetryableAssistantError(candidate) && !isContextOverflow(candidate);
+}
+
+function refusalMessage(details?: StopDetails | null): string {
+  const category = trimNonEmpty(details?.category);
+  const explanation = trimNonEmpty(details?.explanation);
+  const withCategory = category ? `${BASE_REFUSAL_MESSAGE} [${category}]` : BASE_REFUSAL_MESSAGE;
+  const base = category && isSafeRefusalMessage(withCategory) ? withCategory : BASE_REFUSAL_MESSAGE;
+  if (explanation) {
+    const full = `${base}: ${explanation}`;
+    if (isSafeRefusalMessage(full)) return full;
+  }
+  return base;
+}
+
+function mapStopReason(reason: string | null | undefined, details?: StopDetails | null): {
   stopReason: StopReason;
   errorMessage?: string;
 } {
@@ -74,7 +99,7 @@ function mapStopReason(reason: string | null | undefined): {
     case "tool_use":
       return { stopReason: "toolUse" };
     case "refusal":
-      return { stopReason: "error", errorMessage: "The model refused to complete the request" };
+      return { stopReason: "error", errorMessage: refusalMessage(details) };
     case "sensitive":
       return { stopReason: "error", errorMessage: "Provider stopped with: sensitive" };
     default:
@@ -158,6 +183,7 @@ function nativeContent(content: NativeContentBlock[], piNames: Map<string, strin
 class EventTranslator {
   private readonly nativeToContent = new Map<number, number>();
   private sawContentEvent = false;
+  private stopDetails?: StopDetails;
 
   constructor(
     private readonly model: Model<any>,
@@ -183,9 +209,10 @@ class EventTranslator {
         this.stopBlock(event.index);
         break;
       case "message_delta": {
+        if (event.delta.stop_details) this.stopDetails = event.delta.stop_details;
         if (event.delta.stop_reason) {
           this.output.rawStopReason = event.delta.stop_reason;
-          const mapped = mapStopReason(event.delta.stop_reason);
+          const mapped = mapStopReason(event.delta.stop_reason, this.stopDetails);
           this.output.stopReason = mapped.stopReason;
           this.output.errorMessage = mapped.errorMessage;
         }
@@ -210,7 +237,7 @@ class EventTranslator {
     if (message.id) this.output.responseId = message.id;
     updateUsage(this.output, this.model, usage);
     this.output.rawStopReason = message.stop_reason ?? undefined;
-    const mapped = mapStopReason(message.stop_reason);
+    const mapped = mapStopReason(message.stop_reason, message.stop_details ?? this.stopDetails);
     this.output.stopReason = mapped.stopReason;
     this.output.errorMessage = mapped.errorMessage;
     this.output.diagnostics = [
@@ -320,6 +347,13 @@ class EventTranslator {
   }
 }
 
+function stripInternalBlockFields(content: AssistantMessage["content"]): void {
+  for (const block of content) {
+    delete (block as Partial<IndexedBlock>).nativeIndex;
+    delete (block as Partial<IndexedToolCall>).partialJson;
+  }
+}
+
 export function normalizeError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
   const usageCredits = describeUsageCreditsRejection(message);
@@ -409,6 +443,12 @@ export function streamClaudeCode(
           : []),
       ];
 
+      if (output.stopReason === "error" && output.rawStopReason === "refusal" && !options?.signal?.aborted) {
+        stripInternalBlockFields(output.content);
+        stream.push({ type: "error", reason: "error", error: output });
+        stream.end();
+        return;
+      }
       if (output.stopReason === "error" || output.stopReason === "aborted" || output.stopReason === "pending") {
         throw new Error(output.errorMessage || `Claude Code ended with ${output.stopReason}`);
       }
@@ -417,10 +457,7 @@ export function streamClaudeCode(
     } catch (error) {
       output.stopReason = options?.signal?.aborted ? "aborted" : "error";
       output.errorMessage = normalizeError(error);
-      for (const block of output.content) {
-        delete (block as Partial<IndexedBlock>).nativeIndex;
-        delete (block as Partial<IndexedToolCall>).partialJson;
-      }
+      stripInternalBlockFields(output.content);
       stream.push({ type: "error", reason: output.stopReason, error: output });
       stream.end();
     }
