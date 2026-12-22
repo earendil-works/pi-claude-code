@@ -58,9 +58,45 @@ function nativeToolUseId(id: string): string {
   return id.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
 }
 
+/**
+ * Like pi-ai's transformMessages: skip aborted or errored assistant turns and
+ * their results, and answer any tool call left without a result.
+ */
+function pairToolCalls(messages: Message[]): Message[] {
+  const output: Message[] = [];
+  const pending = new Map<string, string>();
+  const close = () => {
+    for (const [id, name] of pending) {
+      output.push({
+        role: "toolResult",
+        toolCallId: id,
+        toolName: name,
+        content: [{ type: "text", text: "No result provided" }],
+        isError: true,
+        timestamp: Date.now(),
+      });
+    }
+    pending.clear();
+  };
+  for (const message of messages) {
+    if (message.role === "toolResult") {
+      if (pending.delete(message.toolCallId)) output.push(message);
+      continue;
+    }
+    if (message.role !== "system") close();
+    if (message.role === "assistant") {
+      if (message.stopReason === "error" || message.stopReason === "aborted") continue;
+      for (const block of message.content) if (block.type === "toolCall") pending.set(block.id, block.name);
+    }
+    output.push(message);
+  }
+  close();
+  return output;
+}
+
 export function prepareMessages(messages: Message[], model: Model<any>): Message[] {
   const toolCallIds = new Map<string, string>();
-  return messages.map((message) => {
+  return pairToolCalls(messages).map((message) => {
     if (message.role === "toolResult") {
       const id = toolCallIds.get(message.toolCallId);
       return id && id !== message.toolCallId ? { ...message, toolCallId: id } : message;
