@@ -302,3 +302,23 @@ test("a tool turn whose result was filled in stays append-only", () => {
   const second = observeTurn({ session: "s", messages: [system, user("a"), call, filled, assistant("ok"), user("b")], ...rebuilt });
   assert.equal(second, undefined);
 });
+
+test("an explicitly undefined field is not a content change", () => {
+  // Pi normalizes an omitted optional field to `undefined` in some paths. It
+  // contributes nothing to the request, so it must contribute nothing here
+  // either: hashing it as `null` would make the shared message differ and every
+  // following turn read as a rewritten history.
+  const plain = { role: "user", content: [{ type: "text", text: "a" }], timestamp: 1 };
+  const explicit = { role: "user", content: [{ type: "text", text: "a", cache_control: undefined }], timestamp: 1 };
+  assert.equal(observeTurn({ session: "s", messages: [system, plain], ...rebuilt }), undefined);
+  // The two forms alternate, which is what Pi does when one path normalizes the
+  // field and another leaves it out.
+  const second = observeTurn({ session: "s", messages: [system, explicit, assistant("ok")], ...rebuilt });
+  assert.equal(second, undefined, "the swap must still read as an append");
+  const third = observeTurn({
+    session: "s",
+    messages: [system, plain, assistant("ok"), assistant("ok2"), user("c")],
+    ...rebuilt,
+  });
+  assert.equal(third, undefined, "and must not accumulate a divergence across turns");
+});

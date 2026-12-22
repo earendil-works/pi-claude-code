@@ -40,12 +40,15 @@ const BOOKKEEPING = new Set([
 /**
  * Stable JSON so two messages with the same fields compare equal regardless of
  * key order. `strip` is only true for the message itself, never for its parts.
+ * An `undefined` field is dropped, as `JSON.stringify` drops it: a message Pi
+ * normalized from an omitted field to an explicit `undefined` still contributes
+ * the same bytes to the request.
  */
 function encode(value: unknown, strip: boolean): string {
   if (Array.isArray(value)) return `[${value.map((item) => encode(item, false)).join(",")}]`;
   if (typeof value !== "object" || value === null) return JSON.stringify(value) ?? "null";
   const entries = Object.entries(value as Record<string, unknown>)
-    .filter(([key]) => !(strip && BOOKKEEPING.has(key)))
+    .filter(([key, item]) => item !== undefined && !(strip && BOOKKEEPING.has(key)))
     .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
   return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${encode(item, false)}`).join(",")}}`;
 }

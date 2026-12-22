@@ -9,6 +9,7 @@ import {
   flushTraces,
   RequestTrace,
   TRACE_DIR_ENV,
+  registeredTraceCount,
   requestTrace,
   usageSummary,
   type TurnTrace,
@@ -205,5 +206,26 @@ test("a trace write failure never surfaces", async (t) => {
     response: { complete: false },
     relay: { denials: 0, upstreamFailed: false },
   });
+  await trace.flush();
+});
+
+test("registers one shutdown flush per trace, not one per turn", async (t) => {
+  const directory = await traceDirectory(t);
+  const trace = await requestTrace({ [TRACE_DIR_ENV]: directory });
+  assert.ok(trace);
+  const before = registeredTraceCount();
+  for (let turn = 0; turn < 50; turn += 1) {
+    trace.record({
+      at: "2026-12-18T12:00:00.000Z",
+      continuation: turn > 0,
+      durationMs: 1,
+      outcome: "ok",
+      response: { complete: true },
+      relay: { denials: 0, upstreamFailed: false },
+    });
+  }
+  // A registry that grew per turn would flush the same trace fifty times at
+  // exit in a long-lived process.
+  assert.equal(registeredTraceCount(), before + 1);
   await trace.flush();
 });

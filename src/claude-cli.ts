@@ -1435,7 +1435,9 @@ class ClaudeProcess {
           relay: {
             denials: this.relay.denied,
             upstreamFailed: this.relay.upstreamFailed,
-            failure: this.relay.failure,
+            // Same rule as the error: a connection failure can quote the body it
+            // was relaying, so only its kind and a digest are kept.
+            failure: this.relay.failure === undefined ? undefined : trace.describeError(this.relay.failure),
           },
         });
       }

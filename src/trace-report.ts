@@ -107,9 +107,21 @@ function compareHistory(
   return { change: "changed", firstChanged: common, dropped: previous.messages.length - common };
 }
 
-/** A turn worth printing: history changed, the cache missed, or a breakpoint moved. */
+/**
+ * A turn worth printing: history changed, the cache missed, a breakpoint moved
+ * in either direction, the tool set changed, or the turn failed. Every one of
+ * those is what makes a cache miss diagnosable, and the renderer prints all of
+ * them, so none may be filtered out here.
+ */
 function notable(event: TurnEvent): boolean {
-  return event.change !== "appended" || event.missed || Boolean(event.breakpointsRemoved?.length);
+  return (
+    event.change !== "appended" ||
+    event.missed ||
+    event.outcome === "error" ||
+    event.tools !== undefined ||
+    Boolean(event.breakpointsAdded?.length) ||
+    Boolean(event.breakpointsRemoved?.length)
+  );
 }
 
 function missing(from: string[], to: string[]): { added: string[]; removed: string[] } {
@@ -145,7 +157,9 @@ function summarize(id: string, entries: TurnTrace[]): SessionReport {
     const event: TurnEvent = {
       turn: index + 1,
       at: entry.at,
-      outcome: entry.outcome,
+      // A line written by an older version, or by a tool other than this trace,
+      // can omit the outcome; treat it as a turn that succeeded.
+      outcome: entry.outcome === "error" ? "error" : "ok",
       messages: shape?.messages.length ?? 0,
       change: FIRST_CHANGE,
       cacheRead: read,
@@ -164,25 +178,30 @@ function summarize(id: string, entries: TurnTrace[]): SessionReport {
         event.tools = shape.tools.count;
       }
     }
-    // A leaked message is followed by the reply and the next prompt, so the
-    // history grows while failing to extend the previous one.
-    const diverged =
-      event.change === "changed" &&
-      (event.firstChanged ?? 0) > 0 &&
-      previous !== undefined &&
-      event.messages > previous.messages.length;
-    divergences = diverged && event.missed ? divergences + 1 : 0;
-    appendedRun = event.change === "appended" ? appendedRun + 1 : 0;
-    const suppressed = warned && appendedRun < REARM_AFTER_APPENDS;
-    const warn = !suppressed && divergences >= REQUIRED_DIVERGENCES;
-    warned = suppressed || warn;
-    if (warn) {
-      event.predictedWarning = true;
-      predictedWarnings.push(event.turn);
+    // The live warning only ever sees successful turns: an error turn never
+    // reaches `observeTurn`, so replaying one into the state machine would
+    // predict warnings the warning itself could not have emitted. The diff is
+    // still taken against the last observed turn, which is the baseline both use.
+    if (event.outcome === "ok") {
+      // A leaked message is followed by the reply and the next prompt, so the
+      // history grows while failing to extend the previous one.
+      const diverged =
+        event.change === "changed" &&
+        (event.firstChanged ?? 0) > 0 &&
+        previous !== undefined &&
+        event.messages > previous.messages.length;
+      divergences = diverged && event.missed ? divergences + 1 : 0;
+      appendedRun = event.change === "appended" ? appendedRun + 1 : 0;
+      const suppressed = warned && appendedRun < REARM_AFTER_APPENDS;
+      const warn = !suppressed && divergences >= REQUIRED_DIVERGENCES;
+      warned = suppressed || warn;
+      if (warn) {
+        event.predictedWarning = true;
+        predictedWarnings.push(event.turn);
+      }
+      if (shape) previous = shape;
+      previousCache = read + write;
     }
-
-    if (shape) previous = shape;
-    previousCache = read + write;
     events.push(event);
   });
 
@@ -198,6 +217,20 @@ function summarize(id: string, entries: TurnTrace[]): SessionReport {
     predictedWarnings,
     events,
   };
+}
+
+/**
+ * Whether a parsed line is a turn this report can compare. A trace file is
+ * append-only and can be truncated mid-write, so a line can parse as JSON and
+ * still not be a turn; those count as unreadable rather than throwing out of a
+ * diagnostic report.
+ */
+function isTurnTrace(value: unknown): value is TurnTrace {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
+  const candidate = value as Partial<TurnTrace>;
+  if (typeof candidate.at !== "string") return false;
+  if (candidate.sessionId !== undefined && typeof candidate.sessionId !== "string") return false;
+  return typeof candidate.response === "object" && candidate.response !== null;
 }
 
 /** Read every trace file in a directory and group its turns by session. */
@@ -217,17 +250,21 @@ export async function readTrace(directory: string): Promise<TraceReport> {
     const text = await readFile(join(directory, name), "utf8").catch(() => "");
     for (const line of text.split("\n")) {
       if (!line.trim()) continue;
-      let entry: TurnTrace;
+      let parsed: unknown;
       try {
-        entry = JSON.parse(line) as TurnTrace;
+        parsed = JSON.parse(line);
       } catch {
         unreadableLines += 1;
         continue;
       }
+      if (!isTurnTrace(parsed)) {
+        unreadableLines += 1;
+        continue;
+      }
       // Without a session id turns cannot be compared, so the file stands in for one.
-      const key = entry.sessionId?.trim() || `file:${name}`;
+      const key = parsed.sessionId?.trim() || `file:${name}`;
       const list = grouped.get(key) ?? [];
-      list.push(entry);
+      list.push(parsed);
       grouped.set(key, list);
       turns += 1;
     }
@@ -251,7 +288,10 @@ function reuse(report: SessionReport): string {
   return `${Math.round((report.cacheRead / total) * 100)}% reused`;
 }
 
-/** One line per session, then one line per turn that changed history or rebuilt the cache. */
+/**
+ * One line per session, then one line per notable turn: history changed, the
+ * cache missed, a breakpoint or the tool set moved, or the turn failed.
+ */
 export function renderReport(report: TraceReport): string {
   const lines: string[] = [];
   if (report.files === 0) {

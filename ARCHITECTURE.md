@@ -109,7 +109,8 @@ position and TTL of every `cache_control` marker — plus response status, reque
 id, token usage, and the relay outcome. Message text, tool arguments, file
 contents and credentials never reach the file, and a failure is stored as a kind
 plus a digest rather than as text, because a failure message can quote an
-upstream error body or the tail of Claude Code's stderr.
+upstream error body or the tail of Claude Code's stderr. The relay's own failure
+is kept the same way for the same reason.
 
 Digests are HMACs under a random key created beside the traces (`trace.key`,
 owner-only). An unkeyed digest of a short message can be confirmed offline by
@@ -122,8 +123,10 @@ linear in the history instead of quadratic on the request path. Each turn is
 queued for writing and a session's cleanup flushes the queue, so the last turn —
 often the failing one — is not lost at exit. `npm run trace:report -- <dir>`
 reads a directory back and prints, per session, how much of the prompt the cache
-served, which turn first changed history instead of appending to it, and where
-cache breakpoints moved.
+served, which turn first changed history instead of appending to it, where cache
+breakpoints and the tool set moved, and which turns failed. A line that parses as
+JSON but is not a recorded turn is counted as unreadable rather than aborting the
+report, since a trace file can be truncated mid-write.
 
 ## Cache-rewrite warning
 
@@ -194,7 +197,10 @@ the divergence side on real data is still unobserved, and
 `npm run trace:report` is the instrument for it. The report replays this warning's own rule and thresholds over a recorded
 trace and names the turns it would have reported — a prediction rather than the
 warning's own output, because a trace holds the bodies that reached the wire
-while the warning compares Pi's messages with bookkeeping fields stripped.
+while the warning compares Pi's messages with bookkeeping fields stripped. Only
+successful turns feed that replay, because only they reach the warning: a failed
+turn never updates the state it observes, so counting one would name a turn the
+warning could not have reported.
 
 ## Tool schemas
 

@@ -1216,3 +1216,77 @@ for await (const line of input) {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("redacts a relay failure to its kind and a digest", async () => {
+  // Reserve a port and close it, so the relay's connection is refused outright.
+  // The failure text names the address, which must not reach the trace.
+  const probe = http.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const port = (probe.address() as { port: number }).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-trace-relay-")));
+  const traceDirectory = join(root, "trace");
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type !== "user") continue;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(\`\${process.env.ANTHROPIC_BASE_URL}/v1/messages\`, {
+        method: "POST",
+        body: JSON.stringify({messages: [frame.message]}),
+      });
+      await response.text();
+    } catch {}
+  }
+  console.log(JSON.stringify({type: "result", subtype: "error_during_execution", is_error: true}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+
+  try {
+    await runClaudeRequest({
+      model: "sonnet",
+      cwd: root,
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "hi" }] } }],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: { tools: [] },
+      env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_TRACE_DIR: traceDirectory },
+      upstreamUrl: `http://127.0.0.1:${port}`,
+      timeoutMs: 5_000,
+    }).then(
+      () => assert.fail("expected the refused upstream to fail the turn"),
+      () => undefined,
+    );
+
+    const trace = await requestTrace({ PI_CLAUDE_CODE_TRACE_DIR: traceDirectory });
+    assert.ok(trace);
+    await trace.flush();
+    const files = (await readdir(traceDirectory)).filter((name) => name.endsWith(".jsonl"));
+    const text = await readFile(join(traceDirectory, files[0]!), "utf8");
+    const entry = JSON.parse(text.trimEnd().split("\n")[0]!);
+    assert.equal(entry.outcome, "error");
+    assert.equal(entry.relay.upstreamFailed, true);
+    // A relay failure is kept the same way as the turn's own error: a kind, a
+    // digest and a length, because its text can quote the body being relayed.
+    assert.deepEqual(Object.keys(entry.relay.failure).sort(), ["digest", "kind", "length"]);
+    assert.ok(!text.includes("ECONNREFUSED"), "the relay failure text must not reach the trace");
+    assert.ok(!text.includes(`:${port}`), "the upstream address must not reach the trace");
+  } finally {
+    closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});

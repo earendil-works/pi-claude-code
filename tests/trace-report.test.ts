@@ -34,7 +34,7 @@ function line(
   at: string,
   labels: string[] | undefined,
   usage: UsageTrace = {},
-  extra: { sessionId?: string; breakpoints?: string[] } = {},
+  extra: { sessionId?: string; breakpoints?: string[]; tools?: number } = {},
 ): string {
   return JSON.stringify({
     at,
@@ -42,7 +42,7 @@ function line(
     continuation: false,
     durationMs: 5,
     outcome: "ok",
-    request: labels ? shape(labels, extra.breakpoints) : undefined,
+    request: labels ? shape(labels, extra.breakpoints, extra.tools) : undefined,
     response: { status: 200, complete: true, usage },
   });
 }
@@ -305,6 +305,114 @@ test("the command prints a report and refuses to run without a directory", async
     );
     assert.equal(badFlag.code, 2);
     assert.match(badFlag.stderr, /Unknown option: --nope/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("prints added breakpoints, tool drift and failed turns", async () => {
+  const directory = await root();
+  try {
+    const lines = [
+      line("2026-12-18T10:00:00.000Z", ["a"], { cacheRead: 4000, cacheWrite: 100 }, { sessionId: "s" }),
+      // Appended and served from cache, but a breakpoint appeared: that decides
+      // whether the next turn can reuse the cache at all, so it must be printed.
+      line("2026-12-18T10:00:01.000Z", ["a", "b"], { cacheRead: 4000, cacheWrite: 100 }, {
+        sessionId: "s",
+        breakpoints: ["system[0]:ephemeral"],
+      }),
+      // Appended and cached, but the tool set changed.
+      line("2026-12-18T10:00:02.000Z", ["a", "b", "c"], { cacheRead: 4000, cacheWrite: 100 }, {
+        sessionId: "s",
+        breakpoints: ["system[0]:ephemeral"],
+        tools: 3,
+      }),
+      // A failed turn appends nothing, so it reports neither a change nor a miss.
+      JSON.stringify({
+        at: "2026-12-18T10:00:03.000Z",
+        sessionId: "s",
+        continuation: false,
+        durationMs: 1,
+        outcome: "error",
+        error: { kind: "upstream", digest: digest("boom"), length: 4 },
+        response: { status: 500, complete: false, errorType: "api_error" },
+        relay: { denials: 0, upstreamFailed: true },
+      }),
+    ];
+    await writeFile(join(directory, "trace.jsonl"), `${lines.join("\n")}\n`, "utf8");
+
+    const report = await readTrace(directory);
+    const session = report.sessions[0]!;
+    assert.deepEqual(
+      session.events.map((event) => event.change),
+      ["first", "appended", "appended", "first"],
+    );
+    assert.equal(session.notableTurns, 3);
+    const text = renderReport(report);
+    assert.match(text, /breakpoints \+1/u);
+    assert.match(text, /tools 2->3/u);
+    assert.match(text, /error:api_error/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("counts non-turn lines instead of failing the report", async () => {
+  const directory = await root();
+  try {
+    // A trace is append-only, so a killed process can leave a half-written
+    // line; a different tool can leave a JSON line that is not a turn.
+    await writeFile(
+      join(directory, "trace.jsonl"),
+      [
+        "null",
+        "{}",
+        "[]",
+        JSON.stringify({ at: 5, response: {} }),
+        JSON.stringify({ at: "2026-12-18T10:00:00.000Z" }),
+        JSON.stringify({ at: "2026-12-18T10:00:01.000Z", response: {} }),
+      ].join("\n"),
+      "utf8",
+    );
+
+    const report = await readTrace(directory);
+    assert.equal(report.unreadableLines, 5);
+    assert.equal(report.turns, 1);
+    assert.equal(report.sessions[0]!.events[0]!.outcome, "ok");
+    assert.match(renderReport(report), /5 unreadable line\(s\)/u);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("a failed turn does not feed the warning's state machine", async () => {
+  const directory = await root();
+  try {
+    // The live warning only runs on a successful turn, so a failed divergence
+    // must not count toward the two that trigger it.
+    const lines = [
+      line("2026-12-18T10:00:00.000Z", ["a", "b"], { cacheWrite: 5000 }, { sessionId: "s" }),
+      line("2026-12-18T10:00:01.000Z", ["a", "x", "c"], { cacheRead: 100, cacheWrite: 4000 }, { sessionId: "s" }),
+      // The turn fails with a divergent request, which the live warning never
+      // sees because streamClaudeCode only reaches observeTurn on success.
+      JSON.stringify({
+        at: "2026-12-18T10:00:02.000Z",
+        sessionId: "s",
+        continuation: false,
+        durationMs: 1,
+        outcome: "error",
+        request: shape(["a", "z", "c", "e"]),
+        response: { status: 200, complete: false, usage: { cacheRead: 100, cacheWrite: 4000 } },
+        relay: { denials: 0, upstreamFailed: false },
+      }),
+      line("2026-12-18T10:00:03.000Z", ["a", "y", "c", "e"], { cacheRead: 100, cacheWrite: 4000 }, { sessionId: "s" }),
+    ];
+    await writeFile(join(directory, "trace.jsonl"), `${lines.join("\n")}\n`, "utf8");
+
+    const report = await readTrace(directory);
+    // Counting the failed turn would name turn 3, which the warning cannot have
+    // seen; the second counted divergence is turn 4.
+    assert.deepEqual(report.sessions[0]!.predictedWarnings, [4]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

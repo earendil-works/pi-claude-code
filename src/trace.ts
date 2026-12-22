@@ -180,8 +180,8 @@ export interface TurnTrace {
   relay: {
     denials: number;
     upstreamFailed: boolean;
-    planResetAt?: number;
-    failure?: string;
+    /** A relay failure, kept as a kind and a digest: its text can quote a body. */
+    failure?: TraceError;
   };
 }
 
@@ -228,7 +228,7 @@ export class RequestTrace {
     ).catch(() => {
       this.stopped = true;
     });
-    open.push(this);
+    open.add(this);
   }
 
   async flush(): Promise<void> {
@@ -263,11 +263,16 @@ async function traceKey(directory: string): Promise<Buffer> {
 }
 
 /** Traces written in this process, so their queued lines can be flushed on shutdown. */
-const open: RequestTrace[] = [];
+const open = new Set<RequestTrace>();
 
 /** Finish queued trace writes; the last turn is often the failing one. */
 export async function flushTraces(): Promise<void> {
-  await Promise.allSettled(open.map((trace) => trace.flush()));
+  await Promise.allSettled([...open].map((trace) => trace.flush()));
+}
+
+/** Traces registered for shutdown flushing. Tests only. */
+export function registeredTraceCount(): number {
+  return open.size;
 }
 
 const traces = new Map<string, Promise<RequestTrace | undefined>>();
