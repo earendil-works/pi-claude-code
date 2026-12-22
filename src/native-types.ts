@@ -25,6 +25,12 @@ export interface NativeMessage extends JsonRecord {
   usage?: NativeUsage;
   stop_reason?: string | null;
   stop_sequence?: string | null;
+  stop_details?: StopDetails | null;
+}
+
+export interface StopDetails {
+  category?: string | null;
+  explanation?: string | null;
 }
 
 export type NativeContentBlock =
@@ -75,7 +81,7 @@ export type AnthropicStreamEvent =
   | { type: "content_block_stop"; index: number }
   | {
       type: "message_delta";
-      delta: { stop_reason?: string | null; stop_sequence?: string | null; [key: string]: unknown };
+      delta: { stop_reason?: string | null; stop_sequence?: string | null; stop_details?: StopDetails | null; [key: string]: unknown };
       usage?: Partial<NativeUsage>;
     }
   | { type: "message_stop" }
