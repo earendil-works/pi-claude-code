@@ -17,7 +17,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { describeUsageCreditsRejection } from "./billing.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
-import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
+import { defaultCatalog } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
   buildExtraBody,
@@ -334,6 +334,7 @@ export function streamClaudeCode(
   model: Model<any>,
   sourceContext: TranscriptContext,
   options?: SimpleStreamOptions,
+  catalog = defaultCatalog,
 ): AssistantMessageEventStream {
   const stream = createAssistantMessageEventStream();
   const output: AssistantMessage = {
@@ -352,7 +353,7 @@ export function streamClaudeCode(
       const context = { ...sourceContext, messages: prepareMessages(sourceContext.messages, model) };
       const nativeTranscript = prepareNativeTranscript(
         context.messages,
-        supportsNativeToolChanges(model.id),
+        catalog.supportsNativeToolChanges(model.id),
       );
       const transcript = nativeTranscript ? context : collapseSystemMessages(context);
       const initialSystem = getInitialSystemMessage(transcript.messages);
@@ -369,12 +370,13 @@ export function streamClaudeCode(
         model.id,
         nativeTranscript?.requestTools ?? preparedTools.nativeTools,
         options,
+        catalog,
       );
       const translator = new EventTranslator(model, output, stream, preparedTools.piNames);
 
       stream.push({ type: "start", partial: output });
       const response = await runClaudeRequest({
-        model: nativeModel(model.id),
+        model: catalog.nativeModel(model.id),
         cwd: process.cwd(),
         frames,
         systemPrompt,
