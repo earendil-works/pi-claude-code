@@ -63,6 +63,8 @@ export interface RunClaudeInput {
   /** Beta features appended to Claude Code's own request header by the turn relay. */
   betas?: string[];
   onEvent?: (event: AnthropicStreamEvent) => void;
+  /** Called as soon as Claude Code reports a rate-limit window update. */
+  onRateLimit?: (info: RateLimitInfo) => void;
   /** Pi session whose linear continuation may reuse a warm Claude process. */
   sessionId?: string;
 }
@@ -1321,7 +1323,10 @@ class ClaudeProcess {
           result = event;
           break;
         } else if (event.type === "rate_limit_event") {
-          if (event.rate_limit_info && typeof event.rate_limit_info === "object") rateLimit = event.rate_limit_info;
+          if (event.rate_limit_info && typeof event.rate_limit_info === "object") {
+            rateLimit = event.rate_limit_info;
+            input.onRateLimit?.(rateLimit);
+          }
         } else if (event.type === "stream_event" && !this.relay.used) {
           deliver(event.event);
         }

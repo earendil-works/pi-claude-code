@@ -44,6 +44,10 @@ unless `PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS` is set. Upstream rejections that
 ask for usage credits (for example third-party app classification) are
 rewritten into the same kind of error. The latest rate-limit status is attached
 to the assistant message as a `claude-code.rate-limit` diagnostic.
+Rate-limit events are also forwarded to Pi's `onResponse` hook as
+`anthropic-ratelimit-unified-*` headers (HTTP 200, with rejection in the
+header), so quota and footer extensions built for the built-in Anthropic
+provider work unchanged.
 
 ## Process reuse
 

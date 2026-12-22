@@ -8,13 +8,21 @@ import { envFlagEnabled } from "./env.ts";
 export const ALLOW_USAGE_CREDITS_ENV = "PI_CLAUDE_CODE_ALLOW_USAGE_CREDITS";
 
 /** Claude Code's `rate_limit_event.rate_limit_info`, as far as this extension relies on it. */
+export interface RateLimitWindow {
+  utilization?: number;
+  resetsAt?: number;
+}
+
 export interface RateLimitInfo {
   status?: string;
   rateLimitType?: string;
   resetsAt?: number;
+  utilization?: number;
   isUsingOverage?: boolean;
   overageStatus?: string;
+  overageResetsAt?: number;
   overageDisabledReason?: string;
+  unifiedWindows?: Record<string, RateLimitWindow | undefined>;
   [key: string]: unknown;
 }
 
