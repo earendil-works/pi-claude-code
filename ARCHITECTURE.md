@@ -78,14 +78,14 @@ tool execution. In particular, it:
   those reminders are not created in the first place. If a request no longer
   lines up with Pi's history, the turn fails rather than sending a guess;
 - relies on replayed assistant frames carrying the model that answered
-  (`responseModel`, recorded from `message_start`, else Pi's stored
-  `message.model`). Claude Code drops signed thinking from replayed turns it
-  cannot attribute to the running model (no tag, `default`, or another
-  model), so without the tag every step re-reasons from scratch. Because the
-  tag passes that filter, `prepareMessages` is the only guard against
-  replaying another model's signatures. Symptom if a future Claude Code
-  changes this: requests carry no thinking in their history and runs take
-  more, smaller steps;
+  (`responseModel`, preferring a `fallback_message` usage iteration over
+  `message_start`, else Pi's stored `message.model`). Claude Code drops signed
+  thinking from replayed turns it cannot attribute to the running model (no
+  tag, `default`, or another model), so without the tag every step re-reasons
+  from scratch. Because the tag passes that filter, `prepareMessages` is the
+  only guard against replaying another model's signatures. Symptom if a future
+  Claude Code changes this: requests carry no thinking in their history and
+  runs take more, smaller steps;
 - records Claude Code's initial native system messages (environment, date),
   then restores their stable layout during full-history replay. When the date
   changes during a session, it moves the newest date reminder to the end of the
@@ -98,6 +98,12 @@ tool execution. In particular, it:
   header; and
 - ties cancellation to the active upstream socket as well as the Claude Code
   process.
+
+## Model-switch warnings
+
+If a response names another model than the selected one (ignoring aliases,
+snapshot dates, `[1m]` suffixes, and `default`), the extension shows a warning
+once per switch while keeping `responseModel` recorded for history replay.
 
 ## Tool schemas
 
