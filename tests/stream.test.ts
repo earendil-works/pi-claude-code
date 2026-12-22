@@ -95,3 +95,74 @@ for await (const line of input) {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("forwards Claude Code rate-limit updates to Pi's onResponse hook", async () => {
+  const root = await mkdtemp(join(tmpdir(), "pi-claude-code-rate-"));
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "test"}));
+  process.exit(0);
+}
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type === "control_request" && frame.request?.subtype === "initialize") {
+    console.log(JSON.stringify({type: "control_response", response: {subtype: "success", request_id: frame.request_id, response: {models: []}}}));
+    continue;
+  }
+  if (frame.type !== "user") continue;
+  const usage = {input_tokens: 3, output_tokens: 1};
+  const events = [
+    {type: "message_start", message: {id: "m_rate", role: "assistant", content: [], usage}},
+    {type: "content_block_start", index: 0, content_block: {type: "text", text: ""}},
+    {type: "content_block_delta", index: 0, delta: {type: "text_delta", text: "ok"}},
+    {type: "content_block_stop", index: 0},
+    {type: "message_delta", delta: {stop_reason: "end_turn"}, usage},
+    {type: "message_stop"}
+  ];
+  for (const event of events) console.log(JSON.stringify({type: "stream_event", event}));
+  console.log(JSON.stringify({type: "assistant", message: {id: "m_rate", role: "assistant", content: [{type: "text", text: "ok"}], stop_reason: "end_turn", usage}}));
+  console.log(JSON.stringify({type: "rate_limit_event", rate_limit_info: {
+    status: "allowed_warning", rateLimitType: "five_hour", utilization: 0.42, resetsAt: 1789770600,
+    unifiedWindows: { five_hour: { utilization: 0.42, resetsAt: 1789770600 } }
+  }}));
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+  const model = CLAUDE_CODE_MODELS.find((candidate) => candidate.id === "claude-opus-5-5")!;
+  const responses: Array<{ status?: number; headers?: Record<string, string>; model?: unknown }> = [];
+  try {
+    const message = await streamClaudeCode(
+      model,
+      {
+        messages: [
+          { role: "system", content: "system", timestamp: 0 },
+          { role: "user", content: [{ type: "text", text: "hello" }], timestamp: 1 },
+        ],
+      } as never,
+      {
+        env: { PI_CLAUDE_CODE_COMMAND: executable },
+        timeoutMs: 5_000,
+        cacheRetention: "none",
+        onResponse: (response: { status?: number; headers?: Record<string, string> }, served: unknown) =>
+          responses.push({ ...response, model: served }),
+      } as never,
+    ).result();
+    assert.equal(message.stopReason, "stop", message.errorMessage);
+    assert.equal(responses.length, 1);
+    assert.equal(responses[0]?.status, 200);
+    assert.equal(responses[0]?.headers?.["anthropic-ratelimit-unified-status"], "allowed_warning");
+    assert.equal(responses[0]?.headers?.["anthropic-ratelimit-unified-5h-utilization"], "0.42");
+    assert.equal((responses[0]?.model as { id?: string }).id, model.id);
+  } finally {
+    await closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
+});
