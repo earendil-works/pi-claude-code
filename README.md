@@ -71,6 +71,23 @@ These environment variables are optional:
 - `PI_CLAUDE_CODE_POWERSHELL`: PowerShell executable used to run a `.ps1`
   `PI_CLAUDE_CODE_COMMAND` (default: `pwsh` when installed, otherwise
   `powershell.exe`).
+- `PI_CLAUDE_CODE_TRACE_DIR`: directory for an opt-in request trace. When set,
+  each turn appends one JSON line describing the request as Claude Code sent it
+  and as the relay forwarded it — model, system and tool counts, one digest per
+  message, cumulative prefix digests, every `cache_control` position — together
+  with response status, token usage, and the relay outcome. Only digests and
+  counts are recorded, never message text or tool arguments; failures are kept
+  as a kind and a digest rather than as text. Digests are keyed by a random
+  owner-only `trace.key` in the directory, so a shared trace cannot be used to
+  confirm guessed content, while turns remain comparable within the directory.
+  Files are owner-only, and tracing is off unless this variable is set.
+  `npm run trace:report -- <dir>` prints a per-session summary of cache reuse,
+  the turn where history first stopped being append-only, and breakpoint
+  movement. The extension also reports a `claude-code.cache-rewrite` diagnostic
+  on an assistant message when Pi's history was rewritten rather than appended
+  between turns and the turn read back less cache than the previous one had
+  cached — how an extension that injects a per-request message without
+  persisting it shows up.
 
 ### Windows
 
