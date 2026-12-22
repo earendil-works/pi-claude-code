@@ -15,6 +15,11 @@ export interface NativeUsage extends JsonRecord {
     thinking_tokens?: number;
     [key: string]: unknown;
   };
+  iterations?: Array<{
+    type?: string;
+    model?: string;
+    [key: string]: unknown;
+  }>;
 }
 
 export interface NativeMessage extends JsonRecord {

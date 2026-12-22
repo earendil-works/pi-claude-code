@@ -160,6 +160,26 @@ export function nativeModel(model: string): string {
   return model.endsWith("[1m]") ? `${canonical}[1m]` : canonical;
 }
 
+function normalizeModelKey(model: string): string {
+  return canonicalRoute(model.trim()).replace(/-\d{8}$/u, "");
+}
+
+/** The model that answered, when it is not the one Pi selected. Snapshot dates, `[1m]`, and `default` do not count. */
+export function substitutedModel(selected: string, served: unknown): string | undefined {
+  if (typeof served !== "string") return undefined;
+  const trimmed = served.trim();
+  if (!trimmed) return undefined;
+  const selectedKey = normalizeModelKey(selected);
+  const servedKey = normalizeModelKey(trimmed);
+  if (selectedKey === "default" || servedKey === "default" || selectedKey === servedKey) return undefined;
+  return trimmed;
+}
+
+/** Normalized key for deduplicating warnings across snapshot-dated and unversioned IDs. */
+export function modelSwitchKey(selected: string, served: string): string {
+  return `${normalizeModelKey(selected)} -> ${normalizeModelKey(served)}`;
+}
+
 function canonicalRoute(model: string): string {
   const withoutSuffix = withoutContextSuffix(model);
   return ALIASES[withoutSuffix] ?? withoutSuffix;

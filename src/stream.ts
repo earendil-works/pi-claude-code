@@ -155,6 +155,13 @@ function nativeContent(content: NativeContentBlock[], piNames: Map<string, strin
   return converted;
 }
 
+function fallbackIterationModel(usage: Partial<NativeUsage> | undefined): string | undefined {
+  const entry = Array.isArray(usage?.iterations)
+    ? usage.iterations.findLast((item) => item?.type === "fallback_message" && typeof item.model === "string" && item.model.trim())
+    : undefined;
+  return entry?.model?.trim() || undefined;
+}
+
 class EventTranslator {
   private readonly nativeToContent = new Map<number, number>();
   private sawContentEvent = false;
@@ -183,6 +190,7 @@ class EventTranslator {
         this.stopBlock(event.index);
         break;
       case "message_delta": {
+        this.applyFallbackModel(event.usage);
         if (event.delta.stop_reason) {
           this.output.rawStopReason = event.delta.stop_reason;
           const mapped = mapStopReason(event.delta.stop_reason);
@@ -208,6 +216,7 @@ class EventTranslator {
     }
 
     if (message.id) this.output.responseId = message.id;
+    this.applyFallbackModel(usage);
     updateUsage(this.output, this.model, usage);
     this.output.rawStopReason = message.stop_reason ?? undefined;
     const mapped = mapStopReason(message.stop_reason);
@@ -217,6 +226,13 @@ class EventTranslator {
       ...(this.output.diagnostics ?? []),
       makeReplayDiagnostic(message, this.output, initialSystemMessages) as never,
     ];
+  }
+
+  private applyFallbackModel(usage: Partial<NativeUsage> | undefined): void {
+    const fallbackModel = fallbackIterationModel(usage);
+    if (fallbackModel) {
+      this.output.responseModel = fallbackModel !== this.model.id ? fallbackModel : undefined;
+    }
   }
 
   private startBlock(nativeIndex: number, native: NativeContentBlock): void {
