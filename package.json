@@ -30,7 +30,8 @@
   },
   "scripts": {
     "test": "node --experimental-transform-types --test tests/*.test.ts",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "trace:report": "node src/trace-report.ts"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

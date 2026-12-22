@@ -10,6 +10,7 @@ import { registerSessionResourceCleanup } from "@earendil-works/pi-ai";
 import { TurnRelay } from "./turn-relay.ts";
 import { usageCreditsAllowed, usageCreditsChargeError, type RateLimitInfo } from "./billing.ts";
 import { envFlagEnabled } from "./env.ts";
+import { flushTraces, requestTrace, usageSummary } from "./trace.ts";
 import type { DiscoveredClaudeModel } from "./model-catalog.ts";
 import type {
   AnthropicStreamEvent,
@@ -1271,6 +1272,8 @@ class ClaudeProcess {
       if (event.type === "message_stop") sawMessageStop = true;
       input.onEvent?.(event);
     };
+    const trace = await requestTrace({ ...process.env, ...input.env });
+    const startedAt = Date.now();
     this.relay.beginTurn(
       deliver,
       (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
@@ -1287,6 +1290,7 @@ class ClaudeProcess {
     let nativeError: string | undefined;
     let turnUuid: string | undefined;
     let rateLimit: RateLimitInfo | undefined;
+    let traceFailure: string | undefined;
 
     try {
       const frames = continuation ? input.frames.slice(-1) : input.frames;
@@ -1405,8 +1409,38 @@ class ClaudeProcess {
           input.initialSystemMessages ?? deriveInitialSystemMessages(this.relay.originalRequestBody),
         rateLimit,
       };
+    } catch (error) {
+      traceFailure = error instanceof Error ? error.message : String(error);
+      throw error;
     } finally {
       input.signal?.removeEventListener("abort", abort);
+      if (trace) {
+        trace.record({
+          at: new Date().toISOString(),
+          sessionId: input.sessionId,
+          continuation,
+          durationMs: Date.now() - startedAt,
+          outcome: traceFailure === undefined ? "ok" : "error",
+          // The text can quote an upstream error body, so only its kind is kept.
+          error: traceFailure === undefined ? undefined : trace.describeError(traceFailure),
+          request: trace.describe(this.relay.originalRequestBody),
+          forwarded: trace.describe(this.relay.requestBody),
+          response: {
+            status: this.relay.status,
+            requestId: this.relay.requestId,
+            errorType: this.relay.capture.errorType,
+            complete: this.relay.capture.complete,
+            usage: usageSummary(this.relay.capture.message?.usage),
+          },
+          relay: {
+            denials: this.relay.denied,
+            upstreamFailed: this.relay.upstreamFailed,
+            // Same rule as the error: a connection failure can quote the body it
+            // was relaying, so only its kind and a digest are kept.
+            failure: this.relay.failure === undefined ? undefined : trace.describeError(this.relay.failure),
+          },
+        });
+      }
       this.relay.finishTurn();
     }
   }
@@ -1538,6 +1572,8 @@ export function cachedClaudeProcessCount(): number {
 
 registerSessionResourceCleanup((sessionId) => {
   void closeClaudeProcesses(sessionId);
+  // The last turn is often the failing one, so its trace line must land.
+  void flushTraces();
 });
 
 export async function runClaudeRequest(input: RunClaudeInput): Promise<RunClaudeOutput> {

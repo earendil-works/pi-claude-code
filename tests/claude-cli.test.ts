@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import * as http from "node:http";
-import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -15,6 +15,7 @@ import {
 } from "../src/claude-cli.ts";
 import type { NativeFrame } from "../src/native-types.ts";
 import { createClaudeCodeProvider } from "../src/provider.ts";
+import { requestTrace } from "../src/trace.ts";
 import { prepareFrames } from "../src/transcript.ts";
 
 type Block = Record<string, unknown>;
@@ -1114,4 +1115,178 @@ test("reports a transient upstream stream error as retryable and keeps others no
   const invalid = await streamError("invalid_request_error", "bad request");
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 200.*upstream said: invalid_request_error: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+test("records one trace line per turn with the request shape and usage", async () => {
+  const upstreamBodies: string[] = [];
+  const upstream = http.createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    upstreamBodies.push(body);
+    response.writeHead(200, { "content-type": "text/event-stream", "request-id": "req_trace" });
+    const usage = { input_tokens: 9, output_tokens: 4, cache_read_input_tokens: 1200, cache_creation_input_tokens: 300 };
+    const events = [
+      { type: "message_start", message: { id: "m_trace", role: "assistant", content: [], usage } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "traced" } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+      { type: "message_stop" },
+    ];
+    response.end(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  const port = (upstream.address() as { port: number }).port;
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-trace-turn-")));
+  const traceDirectory = join(root, "trace");
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type !== "user") continue;
+  await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {
+    method: "POST",
+    headers: {"content-type": "application/json"},
+    body: JSON.stringify({
+      model: "claude-sonnet-4-5-20250929",
+      max_tokens: 1024,
+      system: [{type: "text", text: "secret system prompt", cache_control: {type: "ephemeral"}}],
+      tools: [{name: "bash", description: "run", input_schema: {type: "object"}, cache_control: {type: "ephemeral"}}],
+      messages: [frame.message],
+    }),
+  }).then((response) => response.text());
+  console.log(JSON.stringify({type: "result", subtype: "success", is_error: false, usage: {input_tokens: 9, output_tokens: 4}}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+
+  try {
+    await runClaudeRequest({
+      model: "sonnet",
+      cwd: root,
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "hi" }] } }],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: { tools: [] },
+      env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_TRACE_DIR: traceDirectory },
+      upstreamUrl: `http://127.0.0.1:${port}`,
+      timeoutMs: 5_000,
+    });
+
+    assert.equal(upstreamBodies.length, 1);
+    const trace = await requestTrace({ PI_CLAUDE_CODE_TRACE_DIR: traceDirectory });
+    assert.ok(trace);
+    await trace.flush();
+
+    // The directory also holds the digest key, so count the trace files only.
+    const files = (await readdir(traceDirectory)).filter((name) => name.endsWith(".jsonl"));
+    assert.equal(files.length, 1);
+    const text = await readFile(join(traceDirectory, files[0]!), "utf8");
+    const lines = text.trimEnd().split("\n");
+    assert.equal(lines.length, 1);
+
+    const entry = JSON.parse(lines[0]!);
+    assert.equal(entry.outcome, "ok");
+    assert.equal(entry.continuation, false);
+    assert.equal(entry.request.model, "claude-sonnet-4-5-20250929");
+    assert.ok(entry.request.cacheBreakpoints.includes("system[0]:ephemeral"));
+    assert.ok(entry.request.cacheBreakpoints.includes("tools[0]:bash:ephemeral"));
+    assert.equal(entry.forwarded.messages.length, 1);
+    assert.equal(entry.response.status, 200);
+    assert.equal(entry.response.requestId, "req_trace");
+    assert.equal(entry.response.complete, true);
+    assert.equal(entry.response.usage.input, 9);
+    assert.equal(entry.response.usage.cacheRead, 1200);
+    assert.equal(entry.response.usage.cacheWrite, 300);
+    assert.ok(!text.includes("secret system prompt"));
+  } finally {
+    closeClaudeProcesses();
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("redacts a relay failure to its kind and a digest", async () => {
+  // Reserve a port and close it, so the relay's connection is refused outright.
+  // The failure text names the address, which must not reach the trace.
+  const probe = http.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const port = (probe.address() as { port: number }).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+
+  const root = await realpath(await mkdtemp(join(tmpdir(), "pi-claude-code-trace-relay-")));
+  const traceDirectory = join(root, "trace");
+  const executable = join(root, "fake-claude.mjs");
+  await writeFile(
+    executable,
+    `#!/usr/bin/env node
+import readline from "node:readline";
+if (process.argv.includes("auth") && process.argv.includes("status")) {
+  console.log(JSON.stringify({loggedIn: true, authMethod: "claude.ai", subscriptionType: "max"}));
+  process.exit(0);
+}
+const input = readline.createInterface({input: process.stdin, crlfDelay: Infinity});
+for await (const line of input) {
+  const frame = JSON.parse(line);
+  if (frame.type !== "user") continue;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(\`\${process.env.ANTHROPIC_BASE_URL}/v1/messages\`, {
+        method: "POST",
+        body: JSON.stringify({messages: [frame.message]}),
+      });
+      await response.text();
+    } catch {}
+  }
+  console.log(JSON.stringify({type: "result", subtype: "error_during_execution", is_error: true}));
+}
+`,
+    "utf8",
+  );
+  await chmod(executable, 0o755);
+
+  try {
+    await runClaudeRequest({
+      model: "sonnet",
+      cwd: root,
+      frames: [{ type: "user", message: { role: "user", content: [{ type: "text", text: "hi" }] } }],
+      systemPrompt: "system",
+      manifest: [],
+      extraBody: { tools: [] },
+      env: { PI_CLAUDE_CODE_COMMAND: executable, PI_CLAUDE_CODE_TRACE_DIR: traceDirectory },
+      upstreamUrl: `http://127.0.0.1:${port}`,
+      timeoutMs: 5_000,
+    }).then(
+      () => assert.fail("expected the refused upstream to fail the turn"),
+      () => undefined,
+    );
+
+    const trace = await requestTrace({ PI_CLAUDE_CODE_TRACE_DIR: traceDirectory });
+    assert.ok(trace);
+    await trace.flush();
+    const files = (await readdir(traceDirectory)).filter((name) => name.endsWith(".jsonl"));
+    const text = await readFile(join(traceDirectory, files[0]!), "utf8");
+    const entry = JSON.parse(text.trimEnd().split("\n")[0]!);
+    assert.equal(entry.outcome, "error");
+    assert.equal(entry.relay.upstreamFailed, true);
+    // A relay failure is kept the same way as the turn's own error: a kind, a
+    // digest and a length, because its text can quote the body being relayed.
+    assert.deepEqual(Object.keys(entry.relay.failure).sort(), ["digest", "kind", "length"]);
+    assert.ok(!text.includes("ECONNREFUSED"), "the relay failure text must not reach the trace");
+    assert.ok(!text.includes(`:${port}`), "the upstream address must not reach the trace");
+  } finally {
+    closeClaudeProcesses();
+    await rm(root, { recursive: true, force: true });
+  }
 });

@@ -16,6 +16,7 @@ import {
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { describeUsageCreditsRejection } from "./billing.ts";
+import { describeHistoryRewrite, observeTurn } from "./cache-watch.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
 import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
@@ -391,6 +392,12 @@ export function streamClaudeCode(
       });
       translator.finish(response.message, response.usage, response.initialSystemMessages);
       output.providerThinkingLevel = options?.reasoning;
+      const rewrite = observeTurn({
+        session: options?.sessionId,
+        messages: sourceContext.messages,
+        cacheRead: response.usage?.cache_read_input_tokens,
+        cacheWrite: response.usage?.cache_creation_input_tokens,
+      });
       output.diagnostics = [
         ...(output.diagnostics ?? []),
         {
@@ -398,6 +405,15 @@ export function streamClaudeCode(
           timestamp: Date.now(),
           details: response.relay as never,
         },
+        ...(rewrite
+          ? [
+              {
+                type: "claude-code.cache-rewrite",
+                timestamp: Date.now(),
+                details: { ...rewrite, summary: describeHistoryRewrite(rewrite) } as never,
+              },
+            ]
+          : []),
         ...(response.rateLimit
           ? [
               {
