@@ -47,7 +47,11 @@ to the assistant message as a `claude-code.rate-limit` diagnostic.
 Rate-limit events are also forwarded to Pi's `onResponse` hook as
 `anthropic-ratelimit-unified-*` headers (HTTP 200, with rejection in the
 header), so quota and footer extensions built for the built-in Anthropic
-provider work unchanged.
+provider work unchanged. A reading the event does not carry is left out of the
+headers rather than sent as `null`, and the update is advisory: a consumer that
+throws or rejects cannot fail the turn, because the callback runs inside the
+turn's event loop where an escaping error discards the warm process and the
+reply being streamed.
 
 ## Process reuse
 

@@ -18,7 +18,7 @@ import {
 import { describeUsageCreditsRejection } from "./billing.ts";
 import { runClaudeRequest } from "./claude-cli.ts";
 import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
-import { rateLimitResponse } from "./rate-limit.ts";
+import { forwardRateLimit } from "./rate-limit.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
   buildExtraBody,
@@ -388,9 +388,7 @@ export function streamClaudeCode(
         nativeSystemInjections: nativeTranscript?.systemInjections,
         betas: nativeTranscript ? [NATIVE_TOOL_CHANGES_BETA] : undefined,
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
-        onRateLimit: (info) => {
-          void Promise.resolve(options?.onResponse?.(rateLimitResponse(info), model)).catch(() => {});
-        },
+        onRateLimit: (info) => forwardRateLimit(info, (response) => options?.onResponse?.(response, model)),
         onEvent: (event) => translator.event(event),
       });
       translator.finish(response.message, response.usage, response.initialSystemMessages);
