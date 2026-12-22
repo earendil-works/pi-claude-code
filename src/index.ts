@@ -1,9 +1,30 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { getClaudeStatus } from "./claude-cli.ts";
-import { claudeCodeEnv, createClaudeCodeProvider } from "./provider.ts";
+import { modelSwitchKey, substitutedModel } from "./model-catalog.ts";
+import { claudeCodeEnv, createClaudeCodeProvider, PROVIDER_ID } from "./provider.ts";
 
 export default function claudeCodeExtension(pi: ExtensionAPI): void {
   pi.registerProvider(createClaudeCodeProvider());
+
+  let announced: string | undefined;
+  const resetAnnounced = () => {
+    announced = undefined;
+  };
+  pi.on("session_start", resetAnnounced);
+  pi.on("session_tree", resetAnnounced);
+  pi.on("message_end", (event, ctx) => {
+    const { message } = event;
+    if (message.role !== "assistant" || message.provider !== PROVIDER_ID) return;
+    if (!message.responseModel && !message.responseId && (message.stopReason === "error" || message.stopReason === "aborted")) {
+      return;
+    }
+    const served = substitutedModel(message.model, message.responseModel);
+    const change = served && modelSwitchKey(message.model, served);
+    if (change && change !== announced) {
+      ctx.ui.notify(`Claude switched models: ${served} answered instead of ${message.model}`, "warning");
+    }
+    announced = change;
+  });
 
   pi.registerCommand("claude-code-status", {
     description: "Check the Claude Code executable and subscription login",

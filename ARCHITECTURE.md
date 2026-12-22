@@ -78,14 +78,15 @@ tool execution. In particular, it:
   those reminders are not created in the first place. If a request no longer
   lines up with Pi's history, the turn fails rather than sending a guess;
 - relies on replayed assistant frames carrying the model that answered
-  (`responseModel`, recorded from `message_start`, else Pi's stored
-  `message.model`). Claude Code drops signed thinking from replayed turns it
-  cannot attribute to the running model (no tag, `default`, or another
-  model), so without the tag every step re-reasons from scratch. Because the
-  tag passes that filter, `prepareMessages` is the only guard against
-  replaying another model's signatures. Symptom if a future Claude Code
-  changes this: requests carry no thinking in their history and runs take
-  more, smaller steps;
+  (`responseModel`, preferring a `fallback_message` usage iteration over
+  `message_start` and falling back to the final message's `model` when
+  `message_start` omits it, else Pi's stored `message.model`). Claude Code drops
+  signed thinking from replayed turns it cannot attribute to the running model
+  (no tag, `default`, or another model), so without the tag every step
+  re-reasons from scratch. Because the tag passes that filter, `prepareMessages`
+  is the only guard against replaying another model's signatures. Symptom if a
+  future Claude Code changes this: requests carry no thinking in their history
+  and runs take more, smaller steps;
 - records Claude Code's initial native system messages (environment, date),
   then restores their stable layout during full-history replay. When the date
   changes during a session, it moves the newest date reminder to the end of the
@@ -98,6 +99,18 @@ tool execution. In particular, it:
   header; and
 - ties cancellation to the active upstream socket as well as the Claude Code
   process.
+
+## Model switches and refusals
+
+When a safety classifier refuses a request, Claude Code can retry it on an older
+model. The relay rejects that retry, so a refusal ends the turn with an error
+that includes the API's category and explanation when available (unless that
+text would trigger Pi's retry or overflow classifiers, in which case the details
+stay in a `claude-code.refusal` diagnostic).
+
+If a response names another model than the selected one (ignoring aliases,
+snapshot dates, `[1m]` suffixes, and `default`), the extension shows a warning
+once per switch while still recording `responseModel` for history replay.
 
 ## Tool schemas
 
