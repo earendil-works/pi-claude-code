@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { constants as fsConstants, existsSync } from "node:fs";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -99,28 +99,52 @@ function envValue(env: Record<string, string | undefined>, name: string): string
   return key === undefined ? undefined : env[key];
 }
 
-async function executable(path: string): Promise<boolean> {
+/**
+ * Whether a candidate exists (and, off Windows, is executable). Synchronous on
+ * purpose: a missing path through async `access` costs milliseconds (a thrown
+ * error plus a thread-pool hop) against ~40 µs for a non-throwing `statSync`,
+ * and PATH lookup probes mostly missing paths.
+ */
+function executable(path: string): boolean {
   try {
-    await access(path, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+    if (!statSync(path, { throwIfNoEntry: false })) return false;
+  } catch {
+    // A Windows app execution alias (WindowsApps\pwsh.exe) exists but refuses
+    // stat with EACCES; let access decide, as it always has.
+  }
+  try {
+    accessSync(path, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
     return true;
   } catch {
     return false;
   }
 }
 
-/** Candidate paths for a command name, in the order Windows would resolve them. */
-function commandCandidates(command: string, env: Record<string, string | undefined>): string[] {
+/**
+ * Candidate paths for a command name, in the order Windows would resolve them.
+ * Windows paths are case-insensitive, so a repeated PATH directory or PATHEXT
+ * suffix in any spelling is probed once: a long developer PATH otherwise turns
+ * one lookup into thousands of sequential filesystem calls. Exported for tests.
+ */
+export function commandCandidates(command: string, env: Record<string, string | undefined>): string[] {
   if (isAbsolute(command) || command.includes("/") || command.includes("\\")) return [resolve(command)];
 
-  const extensions =
-    process.platform === "win32"
-      ? (envValue(env, "PATHEXT") || ".COM;.EXE;.BAT;.CMD").split(";").flatMap((suffix) => [suffix, suffix.toLowerCase()])
-      : [""];
+  const win32 = process.platform === "win32";
+  const extensions = win32
+    ? extname(command)
+      ? [""]
+      : (envValue(env, "PATHEXT") || ".COM;.EXE;.BAT;.CMD").split(";").filter(Boolean)
+    : [""];
   const candidates: string[] = [];
+  const seen = new Set<string>();
   for (const directory of (envValue(env, "PATH") || "").split(delimiter)) {
     if (!directory) continue;
     for (const suffix of extensions) {
-      candidates.push(join(directory, process.platform === "win32" && extname(command) ? command : command + suffix));
+      const candidate = join(directory, command + suffix);
+      const key = win32 ? candidate.toLowerCase() : candidate;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      candidates.push(candidate);
     }
   }
   return candidates;
@@ -129,10 +153,7 @@ function commandCandidates(command: string, env: Record<string, string | undefin
 export async function resolveClaudeExecutable(
   env: Record<string, string | undefined> = process.env,
 ): Promise<string | undefined> {
-  for (const candidate of commandCandidates(configuredCommand(env), env)) {
-    if (await executable(candidate)) return candidate;
-  }
-  return undefined;
+  return commandCandidates(configuredCommand(env), env).find(executable);
 }
 
 /**
@@ -145,7 +166,7 @@ function resolvePowerShell(env: Record<string, string | undefined>): string {
   const configured = envValue(env, POWERSHELL_ENV)?.trim();
   if (configured) return configured;
   for (const command of ["pwsh", "powershell"]) {
-    const candidate = commandCandidates(command, env).find((path) => existsSync(path));
+    const candidate = commandCandidates(command, env).find((path) => executable(path));
     if (candidate) return candidate;
   }
   return "powershell.exe";
