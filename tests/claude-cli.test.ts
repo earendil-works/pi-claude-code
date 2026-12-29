@@ -10,6 +10,7 @@ import {
   closeClaudeProcesses,
   discoverClaudeModels,
   getClaudeStatus,
+  restateEfforts,
   rewriteInitialRequest,
   runClaudeRequest,
 } from "../src/claude-cli.ts";
@@ -1114,4 +1115,25 @@ test("reports a transient upstream stream error as retryable and keeps others no
   const invalid = await streamError("invalid_request_error", "bad request");
   assert.match(invalid.message, /Incomplete Claude Code upstream response \(status 200.*upstream said: invalid_request_error: bad request/);
   assert.equal(invalid.retryable, false);
+});
+
+test("states the picked effort before every reply and keeps earlier ones where they applied", () => {
+  const reminder = { role: "system", content: [text("environment")], output_config: { effort: "medium" } };
+  const request = (messages: unknown[]) => Buffer.from(JSON.stringify({ messages }));
+  const restated = (messages: unknown[], effort: string, past: Array<string | undefined>) =>
+    (JSON.parse(restateEfforts(request(messages), request(messages), effort, past).toString("utf8")) as {
+      messages: Array<{ role: string; output_config?: { effort: string } }>;
+    }).messages.map((message) => message.output_config?.effort ?? message.role);
+  const q = (id: string) => ({ role: "user", content: [text(id)] });
+  const a = (id: string) => ({ role: "assistant", content: [text(id)] });
+
+  const first = restated([q("1"), reminder], "xhigh", []);
+  assert.deepEqual(first, ["user", "system", "xhigh"]);
+  const second = restated([q("1"), reminder, a("1"), q("2")], "low", ["xhigh"]);
+  assert.deepEqual(second, [...first, "assistant", "user", "low"]);
+});
+
+test("leaves the effort of a model without per-message effort at the top level", () => {
+  const body = Buffer.from(JSON.stringify({ messages: [{ role: "user", content: "hi" }] }));
+  assert.equal(restateEfforts(body, body, "xhigh", []), body);
 });

@@ -11,6 +11,7 @@ import {
   type SimpleStreamOptions,
   type SystemMessage,
   type TextContent,
+  type ThinkingLevel,
   type Tool,
   type ToolResultMessage,
 } from "@earendil-works/pi-ai";
@@ -456,8 +457,20 @@ export function prepareNativeTranscript(
   };
 }
 
+/** The effort Claude is asked for at one of Pi's thinking levels. */
+export function effortFor(model: Pick<Model<any>, "thinkingLevelMap">, level: ThinkingLevel): string {
+  return model.thinkingLevelMap?.[level] ?? (level === "minimal" ? "low" : level);
+}
+
+/** The effort each replayed assistant message was written at, in request order. */
+export function assistantEfforts(messages: Message[]): Array<string | undefined> {
+  return messages
+    .filter((message) => message.role === "assistant" && assistantContent(message).length > 0)
+    .map((message) => (message as AssistantMessage).providerThinkingLevel);
+}
+
 export function buildExtraBody(
-  modelId: string,
+  model: Pick<Model<any>, "id" | "thinkingLevelMap">,
   nativeTools: Array<Record<string, unknown>>,
   options?: SimpleStreamOptions,
 ): Record<string, unknown> {
@@ -465,11 +478,9 @@ export function buildExtraBody(
   if (options?.maxTokens !== undefined) body.max_tokens = options.maxTokens;
 
   if (options?.reasoning) {
-    if (supportsAdaptiveThinking(modelId)) body.thinking = { type: "adaptive", display: "summarized" };
-    body.output_config = {
-      effort: options.reasoning === "minimal" ? "low" : options.reasoning,
-    };
-  } else if (!supportsDisabledThinking(modelId)) {
+    if (supportsAdaptiveThinking(model.id)) body.thinking = { type: "adaptive", display: "summarized" };
+    body.output_config = { effort: effortFor(model, options.reasoning) };
+  } else if (!supportsDisabledThinking(model.id)) {
     // Models such as Opus 5.5 reject `disabled`; use the lowest adaptive effort instead.
     body.thinking = { type: "adaptive" };
     body.output_config = { effort: "low" };
