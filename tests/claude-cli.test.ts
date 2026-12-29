@@ -934,6 +934,7 @@ for await (const line of input) {
  */
 async function failingUpstreamTurn(
   upstream?: (request: http.IncomingMessage, response: http.ServerResponse) => void,
+  onPayload?: (payload: unknown) => unknown,
 ): Promise<{ message: string; retryable: boolean }> {
   let server: http.Server | undefined;
   let port: number;
@@ -989,6 +990,7 @@ for await (const line of input) {
       systemPrompt: "system",
       manifest: [],
       extraBody: { tools: [] },
+      onPayload,
       env: { PI_CLAUDE_CODE_COMMAND: executable },
       upstreamUrl: `http://127.0.0.1:${port}`,
       timeoutMs: 5_000,
@@ -1004,6 +1006,20 @@ for await (const line of input) {
     await rm(root, { recursive: true, force: true });
   }
 }
+
+test("sends the request as Pi's payload hook returns it", async () => {
+  let sent = "";
+  await failingUpstreamTurn(
+    async (request, response) => {
+      for await (const chunk of request) sent += chunk;
+      response.writeHead(529).end();
+    },
+    async (payload) => ({ ...(payload as object), hooked: true }),
+  );
+  const { hooked, messages } = JSON.parse(sent) as { hooked?: boolean; messages: unknown[] };
+  assert.equal(hooked, true);
+  assert.equal(messages.length, 1);
+});
 
 test("reports a dropped upstream stream as a retryable error", async () => {
   // Anthropic answers 200, starts streaming, then the connection drops.

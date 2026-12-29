@@ -52,6 +52,8 @@ export interface RunClaudeInput {
   systemPrompt: string;
   manifest: ToolManifestEntry[];
   extraBody: Record<string, unknown>;
+  /** Sees the request body as it goes to Anthropic, and may return another one. */
+  onPayload?: (payload: unknown) => unknown;
   signal?: AbortSignal;
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
@@ -1273,7 +1275,16 @@ class ClaudeProcess {
     };
     this.relay.beginTurn(
       deliver,
-      (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
+      async (body) => {
+        const request = rewriteInitialRequest(
+          body,
+          input.frames,
+          input.initialSystemMessages,
+          input.nativeSystemInjections,
+        );
+        const replaced = await input.onPayload?.(JSON.parse(request.toString("utf8")));
+        return replaced === undefined ? request : Buffer.from(JSON.stringify(replaced));
+      },
       input.betas,
     );
 
