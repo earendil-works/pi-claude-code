@@ -1,5 +1,11 @@
 import { createProvider, type AuthContext, type ProviderEnv } from "@earendil-works/pi-ai";
-import { discoverClaudeModels, getClaudeStatus, LOGIN_HINT, POWERSHELL_ENV } from "./claude-cli.ts";
+import {
+  discoverClaudeModels,
+  getClaudeStatus,
+  LOGIN_HINT,
+  POWERSHELL_ENV,
+  type ClaudeStatus,
+} from "./claude-cli.ts";
 import { API_ID, CLAUDE_CODE_MODELS, modelFromDiscovery, PROVIDER_ID } from "./model-catalog.ts";
 import { streamClaudeCode } from "./stream.ts";
 
@@ -26,6 +32,21 @@ async function providerEnvironment(ctx: AuthContext): Promise<ProviderEnv | unde
 // status command look at the same Claude Code installation as requests do.
 let lastProviderEnv: ProviderEnv | undefined;
 
+const SIGNED_IN_FOR_MS = 60_000;
+const statusChecks = new Map<string, { check: Promise<ClaudeStatus>; until: number }>();
+
+/** Pi asks for the provider's auth many times as it starts: one check answers them all, and a login is checked again after a minute. */
+export function checkedStatus(env: Record<string, string | undefined>): Promise<ClaudeStatus> {
+  const key = JSON.stringify(PROVIDER_ENV_NAMES.map((name) => env[name]));
+  const known = statusChecks.get(key);
+  if (known && known.until > Date.now()) return known.check;
+  const forget = () => statusChecks.delete(key);
+  const check = getClaudeStatus(env);
+  statusChecks.set(key, { check, until: Date.now() + SIGNED_IN_FOR_MS });
+  check.then((status) => status.loggedIn || forget(), forget);
+  return check;
+}
+
 /** The environment used to locate and configure Claude Code. */
 export function claudeCodeEnv(): Record<string, string | undefined> {
   return { ...process.env, ...lastProviderEnv };
@@ -49,10 +70,10 @@ export function createClaudeCodeProvider() {
         // Report the external Claude Code subscription as OAuth-shaped auth so
         // Pi can label list-price accounting as "(sub)". Requests still resolve
         // through this ambient method; credentials remain owned by Claude Code.
-        async check({ ctx, signal }) {
+        async check({ ctx }) {
           const providerEnv = await providerEnvironment(ctx);
           lastProviderEnv = providerEnv;
-          const status = await getClaudeStatus(claudeCodeEnv(), signal);
+          const status = await checkedStatus(claudeCodeEnv());
           // Only report the provider as configured when Claude Code is
           // installed and logged in, so Pi hides its models otherwise.
           if (!status.available || !status.loggedIn) return undefined;
