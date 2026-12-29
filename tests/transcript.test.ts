@@ -494,3 +494,31 @@ test("keeps valid names and aliases long names without conflating shared prefixe
   });
   assert.throws(() => prepareTools([tool("probe"), tool("probe")]), /Duplicate/);
 });
+
+for (const caller of [undefined, { type: "direct" }]) test(`keeps no second copy of a message Pi can give back word for word${caller ? ", its direct calls included" : ""}`, () => {
+  const assistant: AssistantMessage = {
+    role: "assistant",
+    api: "test",
+    provider: "claude-code",
+    model: "sonnet",
+    content: [
+      { type: "thinking", thinking: "private", thinkingSignature: "signed" },
+      { type: "toolCall", id: "t1", name: "bash", arguments: { command: "ls" } },
+    ],
+    usage,
+    stopReason: "toolUse",
+    timestamp: 1,
+  };
+  const native = {
+    role: "assistant" as const,
+    content: [
+      { type: "thinking" as const, thinking: "private", signature: "signed" },
+      { type: "tool_use" as const, id: "t1", name: "mcp__pi__bash", input: { command: "ls" }, ...(caller ? { caller } : {}) },
+    ],
+  };
+  const diagnostic = makeReplayDiagnostic(native, assistant);
+  assert.doesNotMatch(JSON.stringify(diagnostic), /private|signed|"ls"/);
+  assistant.diagnostics = [diagnostic as never];
+  const result = { role: "toolResult", toolCallId: "t1", toolName: "bash", content: [], isError: false, timestamp: 2 } as Message;
+  assert.deepEqual(prepareFrames([{ role: "user", content: "go", timestamp: 0 }, assistant, result])[1]?.message.content, native.content);
+});

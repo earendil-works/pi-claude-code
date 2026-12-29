@@ -389,7 +389,11 @@ export function streamClaudeCode(
         sessionId: options?.cacheRetention === "none" ? undefined : options?.sessionId,
         onEvent: (event) => translator.event(event),
       });
-      translator.finish(response.message, response.usage, response.initialSystemMessages);
+      translator.finish(
+        response.message,
+        response.usage,
+        initialSystemMessages ? undefined : response.initialSystemMessages,
+      );
       output.providerThinkingLevel = options?.reasoning;
       output.diagnostics = [
         ...(output.diagnostics ?? []),
