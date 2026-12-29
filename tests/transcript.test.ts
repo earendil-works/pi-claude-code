@@ -252,24 +252,24 @@ test("normalizes tool schemas and builds native generation fields", () => {
     normalizeInputSchema({ oneOf: [{ type: "object" }, { type: "string" }] }),
     { type: "object", properties: {} },
   );
-  assert.deepEqual(buildExtraBody("claude-sonnet-5", prepared.nativeTools, { reasoning: "minimal" }), {
+  assert.deepEqual(buildExtraBody({ id: "claude-sonnet-5" }, prepared.nativeTools, { reasoning: "minimal" }), {
     tools: prepared.nativeTools,
     thinking: { type: "adaptive", display: "summarized" },
     output_config: { effort: "low" },
   });
-  assert.deepEqual(buildExtraBody("claude-haiku-4-5-20251001", [], {}), {
+  assert.deepEqual(buildExtraBody({ id: "claude-haiku-4-5-20251001" }, [], {}), {
     tools: [],
     thinking: { type: "disabled" },
     context_management: { edits: [] },
   });
-  assert.deepEqual(buildExtraBody("claude-sonnet-5", [], {}), {
+  assert.deepEqual(buildExtraBody({ id: "claude-sonnet-5" }, [], {}), {
     tools: [],
     thinking: { type: "disabled" },
     context_management: { edits: [] },
   });
   // Opus 5.5 rejects `thinking.type: disabled` (issue #2).
   for (const id of ["claude-opus-5-5", "default", "claude-fable-5-1"]) {
-    assert.deepEqual(buildExtraBody(id, [], {}), {
+    assert.deepEqual(buildExtraBody({ id }, [], {}), {
       tools: [],
       thinking: { type: "adaptive" },
       output_config: { effort: "low" },

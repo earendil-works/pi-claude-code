@@ -20,6 +20,7 @@ import { runClaudeRequest } from "./claude-cli.ts";
 import { nativeModel, supportsNativeToolChanges } from "./model-catalog.ts";
 import type { AnthropicStreamEvent, NativeContentBlock, NativeMessage, NativeUsage } from "./native-types.ts";
 import {
+  assistantEfforts,
   buildExtraBody,
   getInitialSystemMessages,
   makeReplayDiagnostic,
@@ -366,7 +367,7 @@ export function streamClaudeCode(
       const initialSystemMessages = getInitialSystemMessages(transcript.messages);
       const preparedTools = prepareTools(tools);
       const extraBody = buildExtraBody(
-        model.id,
+        model,
         nativeTranscript?.requestTools ?? preparedTools.nativeTools,
         options,
       );
@@ -380,6 +381,7 @@ export function streamClaudeCode(
         systemPrompt,
         manifest: preparedTools.manifest,
         extraBody,
+        assistantEfforts: assistantEfforts(transcript.messages),
         signal: options?.signal,
         timeoutMs: options?.timeoutMs,
         env: options?.env,
@@ -390,7 +392,7 @@ export function streamClaudeCode(
         onEvent: (event) => translator.event(event),
       });
       translator.finish(response.message, response.usage, response.initialSystemMessages);
-      output.providerThinkingLevel = options?.reasoning;
+      output.providerThinkingLevel = (extraBody.output_config as { effort?: string } | undefined)?.effort;
       output.diagnostics = [
         ...(output.diagnostics ?? []),
         {

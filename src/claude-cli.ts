@@ -52,6 +52,8 @@ export interface RunClaudeInput {
   systemPrompt: string;
   manifest: ToolManifestEntry[];
   extraBody: Record<string, unknown>;
+  /** The effort each replayed assistant message was written at, in request order. */
+  assistantEfforts?: Array<string | undefined>;
   signal?: AbortSignal;
   timeoutMs?: number;
   env?: Record<string, string | undefined>;
@@ -656,6 +658,7 @@ function withoutCacheControl(value: unknown): unknown {
 interface NativeRequestMessage {
   role?: string;
   content?: unknown;
+  output_config?: { effort?: string };
 }
 
 function requestMessages(body: Buffer | undefined): NativeRequestMessage[] | undefined {
@@ -994,6 +997,36 @@ function withDateReminderAtEnd(messages: NativeRequestMessage[]): NativeRequestM
   return [...output, { role: "system", content: newest }];
 }
 
+const EFFORTS = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+/**
+ * State the effort before every reply. Claude Code puts its own default on its
+ * first system message, and an effort on a message stays in effect over the
+ * request's top-level value until a later message changes it. Restating past
+ * efforts where they applied keeps the cached prefix unchanged when the level
+ * changes. Models without per-message effort get no such default, and their
+ * requests are left alone.
+ */
+export function restateEfforts(
+  body: Buffer,
+  original: Buffer,
+  effort: string | undefined,
+  assistantEfforts: Array<string | undefined> = [],
+): Buffer {
+  const stated = (message: NativeRequestMessage) => message.output_config !== undefined;
+  if (!effort || !requestMessages(original)?.some(stated)) return body;
+
+  const payload = JSON.parse(body.toString("utf8")) as { messages: NativeRequestMessage[] };
+  const statement = (level: string) => ({ role: "system", content: [], output_config: { effort: level } });
+  let turn = 0;
+  const messages = payload.messages.flatMap(({ output_config: _, ...message }) => {
+    if (message.role !== "assistant") return [message];
+    const past = assistantEfforts[turn++];
+    return past && EFFORTS.has(past) ? [statement(past), message] : [message];
+  });
+  return Buffer.from(JSON.stringify({ ...payload, messages: [...messages, statement(effort)] }));
+}
+
 export function rewriteInitialRequest(
   body: Buffer,
   frames: NativeFrame[],
@@ -1273,7 +1306,13 @@ class ClaudeProcess {
     };
     this.relay.beginTurn(
       deliver,
-      (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
+      (body) =>
+        restateEfforts(
+          rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
+          body,
+          (input.extraBody.output_config as { effort?: string } | undefined)?.effort,
+          input.assistantEfforts,
+        ),
       input.betas,
     );
 
