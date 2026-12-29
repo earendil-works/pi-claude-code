@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   getDeclaredTools,
   getInitialSystemMessage,
@@ -40,10 +41,14 @@ export interface NativeTranscriptPlan {
 }
 
 interface ReplayCarrier {
-  version: 1;
-  message: NativeMessage;
-  projection: AssistantProjection;
+  version: 2;
+  /** What Claude wrote, kept only where Pi's own copy of the message doesn't give it back word for word. */
+  content?: NativeContentBlock[];
+  /** Whether Claude's tool calls name a direct caller, which Pi's copy leaves out. */
+  directCalls?: boolean;
   initialSystemMessages?: unknown[];
+  /** Tells whether the message was changed since. */
+  written: string;
 }
 
 interface AssistantProjection {
@@ -166,7 +171,7 @@ function assistantProjection(message: AssistantMessage): AssistantProjection {
 function isReplayCarrier(value: unknown): value is ReplayCarrier {
   if (!value || typeof value !== "object") return false;
   const carrier = value as Partial<ReplayCarrier>;
-  return carrier.version === 1 && !!carrier.message && !!carrier.projection;
+  return carrier.version === 2 && typeof carrier.written === "string";
 }
 
 function replayCarrier(message: AssistantMessage): ReplayCarrier | undefined {
@@ -185,8 +190,8 @@ export function getInitialSystemMessages(messages: Message[]): unknown[] | undef
   return undefined;
 }
 
-function projectionsEqual(left: AssistantProjection, right: AssistantProjection): boolean {
-  return JSON.stringify(left) === JSON.stringify(right);
+function written(message: AssistantMessage): string {
+  return createHash("sha256").update(JSON.stringify(assistantProjection(message))).digest("hex");
 }
 
 function imageBlock(block: ImageContent): Record<string, unknown> {
@@ -224,7 +229,7 @@ function toolResultContent(message: ToolResultMessage): string | unknown[] {
   );
 }
 
-function canonicalAssistantContent(message: AssistantMessage): NativeContentBlock[] {
+function canonicalAssistantContent(message: AssistantMessage, directCalls = false): NativeContentBlock[] {
   const blocks: NativeContentBlock[] = [];
   for (const block of message.content) {
     if (block.type === "text" && block.text.trim()) {
@@ -245,6 +250,7 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
         id: block.id,
         name: `${TOOL_PREFIX}${wireToolName(block.name)}`,
         input: clone(block.arguments) as Record<string, unknown>,
+        ...(directCalls ? { caller: { type: "direct" } } : {}),
       });
     }
   }
@@ -253,11 +259,11 @@ function canonicalAssistantContent(message: AssistantMessage): NativeContentBloc
 
 function assistantContent(message: AssistantMessage): NativeContentBlock[] {
   const carrier = replayCarrier(message);
-  if (carrier && projectionsEqual(assistantProjection(message), carrier.projection)) {
-    return clone(carrier.message.content);
+  if (carrier && carrier.written === written(message)) {
+    return carrier.content ? clone(carrier.content) : canonicalAssistantContent(message, carrier.directCalls);
   }
 
-  // A changed projection must not restore stale signed thinking. For messages
+  // A changed message must not restore stale signed thinking. For messages
   // produced by this provider without a carrier (for example an old session),
   // canonical signed blocks are still the best available replay.
   if (carrier) {
@@ -486,14 +492,17 @@ export function makeReplayDiagnostic(
   output: AssistantMessage,
   initialSystemMessages?: unknown[],
 ) {
+  const directCalls = message.content.some((block) => block.type === "tool_use" && block.caller !== undefined);
+  const restorable = isDeepStrictEqual(canonicalAssistantContent(output, directCalls), message.content);
   return {
     type: NATIVE_REPLAY_DIAGNOSTIC,
     timestamp: Date.now(),
     details: {
       carrier: {
-        version: 1,
-        message: clone(message),
-        projection: assistantProjection(output),
+        version: 2,
+        written: written(output),
+        ...(restorable ? {} : { content: clone(message.content) }),
+        ...(restorable && directCalls ? { directCalls } : {}),
         ...(initialSystemMessages ? { initialSystemMessages: clone(initialSystemMessages) } : {}),
       },
     },
