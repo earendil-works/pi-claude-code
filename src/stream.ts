@@ -380,6 +380,7 @@ export function streamClaudeCode(
         systemPrompt,
         manifest: preparedTools.manifest,
         extraBody,
+        onPayload: options?.onPayload && ((payload) => options.onPayload!(payload, model)),
         signal: options?.signal,
         timeoutMs: options?.timeoutMs,
         env: options?.env,

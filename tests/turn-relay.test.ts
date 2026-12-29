@@ -44,7 +44,7 @@ test("relays one upstream Messages request and captures its SSE response", async
     `http://127.0.0.1:${upstreamPort}`,
     5_000,
     (event) => observed.push(event.type),
-    (body) => Buffer.from(JSON.stringify({ ...JSON.parse(body.toString("utf8")), rewritten: true })),
+    async (body) => Buffer.from(JSON.stringify({ ...JSON.parse(body.toString("utf8")), rewritten: true })),
     ["native-tools-test"],
   );
 
